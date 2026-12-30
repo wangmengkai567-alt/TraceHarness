@@ -111,10 +111,10 @@ class ShellTools:
             return ToolResult(False, error='docker_execution_uncertain', data={'cause': str(error)})
         except OSError:
             return ToolResult(False, error='docker_start_or_control_error')
-        result = ToolResult(not data['timed_out'] and data['exit_code'] == 0, data=data,
-                            error='shell_timeout' if data['timed_out'] else
-                            'shell_command_failed' if data['exit_code'] else None,
-                            truncated=data['truncated'])
+        error = ('shell_timeout' if data['timed_out'] else
+                 'shell_oom_killed' if data.get('oom_killed') else
+                 'shell_command_failed' if data['exit_code'] != 0 else None)
+        result = ToolResult(error is None, data=data, error=error, truncated=data['truncated'])
         while data['output'] and len(json.dumps(result.wire(), ensure_ascii=False)) > self.config.max_output_chars:
             data['output'] = data['output'][:len(data['output']) // 2]
             data['truncated'] = True

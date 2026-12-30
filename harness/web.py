@@ -116,12 +116,14 @@ class RunManager:
         record = self.live(run_id)
         if record is None:
             return "interrupted"
-        return "cancelling" if record.cancel.is_set() else record.status
+        if record.cancel.is_set():
+            return "cancelling"
+        return "running" if record.status == "finalizing" else record.status
 
     def current(self, run_id: str) -> ActiveRun:
         # 取消、审批和回答只允许操作当前仍在执行的任务。
         record = self.live(run_id)
-        if not record:
+        if not record or record.status == "finalizing":
             raise APIError(409, "run_not_active")
         return record
 
@@ -155,10 +157,10 @@ class RunManager:
                 raise ValueError
         except (OSError, ValueError, RuntimeError):
             raise APIError(400, "workspace_must_exist") from None
-        try:
-            names = input_names(path, body.get("input_files", []))
-        except (FileError, OSError):
-            raise APIError(400, "invalid_input_files") from None
+        # 同一请求的身份只取决于提交内容，不受重试时输入文件或自动纳入的规范变化影响。
+        submitted = body.get("input_files", [])
+        if not isinstance(submitted, list) or any(not isinstance(name, str) for name in submitted):
+            raise APIError(400, "invalid_input_files")
         # Web 只可追加文件断言，不能移除服务配置的检查或注入验收命令。
         extra = body.get("checks", [])
         if mode != "model" and "checks" in body:
@@ -167,7 +169,7 @@ class RunManager:
             combined = combine_checks(self.config, extra)
         except ValueError:
             raise APIError(400, "invalid_task_checks") from None
-        signature = digest(json.dumps({"task": task, "input_files": names, "checks": combined},
+        signature = digest(json.dumps({"task": task, "input_files": submitted, "checks": combined},
                                       ensure_ascii=False, sort_keys=True).encode("utf-8"))
         session_id, request_id = body.get("session_id"), body.get("request_id")
         if mode == "model":
@@ -193,6 +195,10 @@ class RunManager:
             raise APIError(400, "demo_has_no_session")
         if self.active and self.active.job and not self.active.job.done():
             raise APIError(409, "another_run_is_active")
+        try:
+            names = input_names(path, submitted)
+        except (FileError, OSError):
+            raise APIError(400, "invalid_input_files") from None
         # 先构建真实模型再创建记录；配置缺失直接报错，不静默切换到模拟模型。
         try:
             model = self.model_factory() if mode == "model" else None
@@ -209,6 +215,7 @@ class RunManager:
 
     async def run_model(self, record: ActiveRun, task: str, workspace: Path, model, names, checks):
         # 把 Web 的审批等待函数、阶段状态回调和取消事件注入 Runner。
+        runner = None
         try:
             runner = Runner(self.config, model, secrets=self.secrets,
                             approve=lambda spec: self.request_approval(record, spec),
@@ -220,15 +227,23 @@ class RunManager:
                 request_id=record.request_id,
                 request_signature=record.request_signature, root_lock=self.root_lock,
                 task_checks=checks)
-            self.process_control_blocked = runner.termination_unconfirmed
             record.status = result["status"]
         except asyncio.CancelledError:
             record.status = "cancelled"
             raise
         except Exception:
             # 未处理的 IO/服务商异常只返回固定错误码，避免将原始异常写入界面或日志。
-            record.status = "failed"
-            record.store.emit("web_run_error", code="run_start_or_storage_error")
+            record.status = "finalizing"
+            session_error = None
+            if not (record.store.directory / "result.json").is_file():
+                try:
+                    await self.sessions.update(record.session_id, record.store.run_id, status="interrupted")
+                except SessionError as error:
+                    session_error = error.code
+            record.store.emit("web_run_error", code="run_start_or_storage_error", session_error=session_error)
+        finally:
+            if runner and runner.termination_unconfirmed:
+                self.process_control_blocked = True
 
     async def request_question(self, record: ActiveRun, call_id: str, question: str, duration: float):
         previous_status = record.status
@@ -356,8 +371,8 @@ class RunManager:
                       "reason": reason, "answer": answer, "verified": False, "state": None,
                       "finished_at": utc_now(), "elapsed_seconds": round(time.monotonic() - started, 3),
                       "run_directory": str(store.directory)}
-            store.emit("run_finished", **result)
             store.write_json("result.json", result)
+            store.emit("run_finished", **result)
 
     async def cancel(self, run_id: str):
         # 设置协作式取消信号，由 Runner 处理当前操作及子进程清理；不是直接丢弃任务。
@@ -426,6 +441,7 @@ class RunManager:
         manifest = read_json(folder / "workspace_manifest.json", {"changes": [], "complete": False,
                             "errors": ["manifest_unavailable"]})
         return {"run_id": run_id, "status": result["status"] if result else self.transient_status(run_id),
+                "finalizing": bool(active and active.status == "finalizing"),
                 "metadata": metadata, "state": state, "rules": read_json(folder / "rules.json"),
                 "result": result, "artifacts": manifest["changes"], "workspace_manifest": manifest,
                 "sandbox": read_json(folder / "sandbox.json", {"containers": []}),
@@ -435,6 +451,8 @@ class RunManager:
                 "checks": {"verified": bool(result and result.get("verified")),
                            "evidence": result.get("checks", []) if result else [],
                            "note": ("仅所配置检查项通过，不代表全部需求已验证。" if result and result.get("verified") else
+                                    "最终产物核对失败，检查记录仅代表检查时的版本。" if result and result["reason"] in {
+                                        "workspace_collection_incomplete", "verified_file_changed"} else
                                     "配置检查未全部通过；请查看检查证据。" if result and result.get("checks") else
                                     "尚未配置或尚未执行结果检查；模型自检可查看工具轨迹。")},
                 "approval": active.approval if active else None,
@@ -462,8 +480,9 @@ class RunManager:
         session_match = re.fullmatch(r"/api/sessions/([0-9a-f]{32})", path)
         if method == "GET" and session_match:
             doc, _ = await self.sessions.load(session_match[1])
-            if doc["last_run"] and doc["last_run"]["status"] == "running" and doc["last_run"]["owner"] != self.owner:
-                doc["last_run"]["status"] = "interrupted"
+            last = doc["last_run"]
+            if last and last["status"] == "running" and (last["owner"] != self.owner or not self.live(last["run_id"])):
+                last["status"] = "interrupted"
             return self.sessions.public(doc)
         if method == "GET" and path == "/api/runs":
             rows = await asyncio.to_thread(recent_runs, self.root)

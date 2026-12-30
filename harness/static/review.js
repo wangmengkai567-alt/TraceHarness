@@ -1,6 +1,9 @@
 "use strict";
 // 只从本次运行报告生成视图。请求记录为空时，不用估算值补齐用量。
 const checkReasons = {
+  shell_timeout: "命令超时，已停止重试", shell_oom_killed: "容器内存耗尽，已停止重试",
+  approval_reject: "审批被拒绝", side_effect_uncertain_no_replay: "上次执行结果未知，已阻止重放",
+  docker_execution_uncertain: "容器执行结果未知，已停止重试",
   not_a_regular_file: "未找到普通文件", required_text_missing: "缺少指定文本",
   json_pointer_missing: "找不到字段", invalid_json_document: "JSON 格式无效或有重复键",
   json_value_mismatch: "字段值或类型不符", check_interrupted: "检查中断",
@@ -47,6 +50,9 @@ function renderReview(value) {
   }
   const title = node("h3", "", "验收记录");
   view.append(title);
+  if (["verified_file_changed", "workspace_collection_incomplete"].includes(result?.reason)) {
+    view.append(node("p", "muted", reasons[result.reason] + " 以下记录仅反映各轮检查时的状态。"));
+  }
   if (specs.length) {
     for (const spec of specs) {
       const detail = node("details", "spec-row");

@@ -276,15 +276,28 @@ class Sessions:
                 raise SessionError("session_group_limit")
             if last["status"] != "running":
                 raise SessionError("session_run_not_active")
+            if last["pending"]:
+                submitted = [(item["call_id"], item["name"]) for item in last["pending"]]
+                returned = [(call["id"], call["function"]["name"]) for call in messages[0].get("tool_calls", [])]
+                if submitted != returned:
+                    raise SessionError("session_pending_mismatch")
             doc["groups"].append(group)
             doc["state"], last["pending"] = state, []
         if pending is not None:
             if last["status"] != "running":
                 raise SessionError("session_run_not_active")
+            if pending and last["pending"] and pending != last["pending"]:
+                raise SessionError("session_pending_mismatch")
             last["pending"] = pending
         if status is not None:
             if status not in TERMINAL:
                 raise SessionError("invalid_session_run_status")
+            if last["pending"] and status in {"completed", "unverified"}:
+                raise SessionError("session_pending_mismatch")
+            if last["status"] != "running":
+                if last["status"] == status and (state is None or state == doc["state"]):
+                    return doc, True
+                raise SessionError("session_run_not_active")
             last["status"] = status
             if state is not None:
                 doc["state"] = state

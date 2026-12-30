@@ -88,6 +88,7 @@ class Workspace:
         self.root = store.directory / "workspace"
         self.root.mkdir()
         self.baseline = {}
+        self.final_files = {}
         self.rules = None
         total = 0
         for name in input_names(source, names):
@@ -159,6 +160,7 @@ class Workspace:
                 if name not in seen:
                     changes.append({"path": name, "change": "deleted", "before_sha256": old["sha256"],
                                     "sha256": None, "bytes": None})
+        self.final_files = {os.path.normcase(name): value for name, value in seen.items()}
         self.manifest.update(changes=changes, complete=not errors, errors=errors)
         self.store.write_json("workspace_manifest.json", self.manifest)
         self.store.emit("workspace_collected", **self.manifest)

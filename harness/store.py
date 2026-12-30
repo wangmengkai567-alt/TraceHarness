@@ -55,15 +55,21 @@ class RunStore:
             return [self.redact(item) for item in value]
         return value
 
-    def write_json(self, name: str, payload: dict) -> None:
-        # 先完整写临时文件再原子替换，避免读者在覆盖过程中读到半份 JSON。
-        destination = self.directory / name
-        temporary = destination.with_suffix(".tmp")
+    def stage_json(self, name: str, payload: dict) -> None:
+        # 先把完整内容落盘，未发布的临时文件不作为运行结果读取。
+        temporary = (self.directory / name).with_suffix(".tmp")
         with temporary.open("w", encoding="utf-8", newline="\n") as stream:
             json.dump(self.redact(payload), stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, destination)
+
+    def publish_json(self, name: str) -> None:
+        destination = self.directory / name
+        os.replace(destination.with_suffix(".tmp"), destination)
+
+    def write_json(self, name: str, payload: dict) -> None:
+        self.stage_json(name, payload)
+        self.publish_json(name)
 
     def emit(self, kind: str, **data) -> None:
         # kind 是事件类型，**data 是附带字段；每条事件占一行，便于增量读取。

@@ -172,16 +172,33 @@ class Runner:
 
         async def finish(status: Status, reason: str, answer: str | None = None) -> dict:
             # 所有终止路径共用：汇总回答、预算、证据、未决副作用和未完成计划并落盘。
-            if session_started and not session_failed:
-                try:
-                    await sessions.update(session_id, store.run_id, status=status.value,
-                                          state=store.redact(context.snapshot()) if context else None)
-                    store.emit("session_run_finished", session_id=session_id, status=status.value)
-                except SessionError as error:
-                    status, reason = Status.FAILED, error.code
-                    store.emit("session_error", session_id=session_id, code=error.code)
             manifest = (copy_workspace.collect(not self.termination_unconfirmed)
                         if copy_workspace else {"changes": [], "complete": False, "errors": ["workspace_not_prepared"]})
+            if status in {Status.COMPLETED, Status.UNVERIFIED}:
+                try:
+                    check()
+                except Halt as halt:
+                    status, reason = halt.status, halt.reason
+                except MemoryError as error:
+                    status, reason = Status.FAILED, error.code
+                else:
+                    if not manifest["complete"]:
+                        status, reason = Status.FAILED, "workspace_collection_incomplete"
+                    elif status == Status.COMPLETED:
+                        for item in check_evidence:
+                            if item["type"] == "shell":
+                                continue
+                            final = copy_workspace.final_files.get(os.path.normcase(item["path"]))
+                            if final != {"sha256": item["sha256"], "bytes": item["bytes"]}:
+                                status, reason = Status.FAILED, "verified_file_changed"
+                                store.emit("verified_file_changed", check_id=item["id"], path=item["path"])
+            self.phase("finalizing")
+            unverified_scope = "No verified completion; consult checks and unfinished work."
+            unresolved = list(context.memory["unresolved"]) if context else []
+            if recovery:
+                unresolved.extend(recovery.unresolved.values())
+            unresolved.extend({"call_id": op["call_id"], "tool": op["name"], "reason": op["error"]}
+                              for op in operations if op["ok"] is None and op["name"] in {"write_file", "run_command"})
             result = store.redact({
                 "schema_version": 1, "run_id": store.run_id, "status": status.value,
                 "session_id": session_id,
@@ -196,15 +213,29 @@ class Runner:
                 "workspace": str(store.directory / "workspace"), "source_workspace": str(source_workspace),
                 "checks": check_evidence, "verification_attempts": len(verification_history),
                 "verification_history": verification_history,
-                "unresolved": ((context.memory["unresolved"] if context else [])
-                               + list(recovery.unresolved.values()) if recovery else []),
+                "unresolved": unresolved,
                 "unfinished_steps": [step for step in context.plan if step["status"] != "completed"] if context else [],
                 "network": network.summary(), "citation_check": network.citation_check(answer),
                 "completion_scope": "Only configured checks are verified." if status == Status.COMPLETED else
-                                    "No verified completion; consult checks and unfinished work.",
+                                    unverified_scope,
             })
+            # 先完成序列化和磁盘同步。会话拒绝提交时，只发布失败报告。
+            store.stage_json("result.json", result)
+            session_error = None
+            if session_started and not session_failed:
+                try:
+                    await sessions.update(session_id, store.run_id, status=status.value, state=result["state"])
+                except SessionError as error:
+                    session_error = error.code
+                    result.update(status=Status.FAILED.value, reason=error.code, verified=False,
+                                  completion_scope=unverified_scope)
+                    store.stage_json("result.json", result)
+            store.publish_json("result.json")
+            if session_error:
+                store.emit("session_error", session_id=session_id, code=session_error)
+            elif session_started and not session_failed:
+                store.emit("session_run_finished", session_id=session_id, status=status.value)
             store.emit("run_finished", **result)
-            store.write_json("result.json", result)
             return result
 
         async def save_group(group):
@@ -280,12 +311,17 @@ class Runner:
                            elapsed_seconds=round(time.monotonic() - began, 3))
                 raise
 
+        def require_tool_budget(count, purpose):
+            remaining = config.max_tool_calls - tool_calls
+            if count > remaining:
+                store.emit("tool_dispatch_blocked", reason="tool_call_limit", purpose=purpose,
+                           requested=count, remaining=remaining)
+                raise Halt(Status.BUDGET_EXCEEDED, "tool_call_limit")
+
         async def dispatch(call: ToolCall, purpose="task") -> ToolResult:
             # 工具和验收共用的执行入口：计数 → 记录 → 恢复检查 → 执行 → 保存反馈。
             nonlocal tool_calls
             check()
-            if tool_calls >= config.max_tool_calls:
-                raise Halt(Status.BUDGET_EXCEEDED, "tool_call_limit")
             tool_calls += 1
             if sessions and purpose == "verification":
                 await controlled(sessions.update(session_id, store.run_id,
@@ -296,10 +332,7 @@ class Runner:
                       "ok": None, "error": "operation_interrupted_or_outcome_unknown"}
             operations.append(record)
             # 先登记“结果未知”，即使执行中断，报告仍能反映这次操作曾被请求。
-            result = recovery.blocked(call)
-            # 配置检查允许重复执行，但仍需新审批；已被用户拒绝的命令不会因此放行。
-            if purpose == "verification" and result and result.error == "side_effect_uncertain_no_replay":
-                result = None
+            result = recovery.blocked(call, purpose=purpose)
             if result is None:
                 try:
                     # Shell 外层时限要容纳审批等待与命令执行；各阶段仍受总时限约束。
@@ -322,13 +355,14 @@ class Runner:
                     result = ToolResult(False, error=error.code)
                 except Exception:
                     result = ToolResult(False, error="tool_execution_error")
-            recovery.observe(call, result)
+            delivered = bound_result(result, config.max_output_chars)
+            recovery.observe(call, delivered if call.name == "read_file" else result, purpose=purpose)
             # 操作证据由真实返回值提取；模型声称“已创建”的文件不直接列为产物。
             record.update(ok=result.ok, error=result.error, elapsed_ms=round((time.monotonic() - tool_started) * 1000))
             if isinstance(result.data, dict):
                 record["evidence"] = {key: value for key, value in result.data.items()
                                       if key in {"path", "sha256", "bytes", "exit_code", "timed_out"}}
-            result = bound_result(result, config.max_output_chars)
+            result = delivered
             if call.name == "ask_user" and result.ok:
                 calls.answers[call.id] = result.data["question_id"]
             store.emit("tool_responded", call_id=call.id, name=call.name, result=result.wire(), purpose=purpose)
@@ -500,11 +534,10 @@ class Runner:
                     # 即使适配器无视空工具列表仍返回调用，执行器也会拒绝，保住最终回答轮。
                     store.emit("tool_dispatch_blocked", reason="final_response_only")
                     raise Halt(Status.BUDGET_EXCEEDED, "turn_limit")
+                require_tool_budget(len(reply.tool_calls), "task")
                 group = [message]
                 if len(reply.tool_calls) > 1 and any(call.name == "ask_user" for call in reply.tool_calls):
                     # Validate the whole batch before dispatching even its first operation.
-                    if tool_calls + len(reply.tool_calls) > config.max_tool_calls:
-                        raise Halt(Status.BUDGET_EXCEEDED, "tool_call_limit")
                     tool_calls += len(reply.tool_calls)
                     store.emit("tool_batch_rejected", reason="ask_user_must_be_only_tool",
                                call_ids=ids)
@@ -520,7 +553,9 @@ class Runner:
                     await save_group(group)
                     if not checks:
                         # 没有配置检查时只能标记为未验证，不能凭模型回答标记 completed。
-                        return await finish(Status.UNVERIFIED, "model_finished_without_verifier", reply.content)
+                        outcome = (Status.UNVERIFIED, "model_finished_without_verifier", reply.content)
+                        break
+                    require_tool_budget(sum(spec["type"] == "shell" for spec in checks), "verification")
                     attempt = len(verification_history) + 1
                     self.phase("verifying")
                     store.emit("verification_started", attempt=attempt, turn=turn)
@@ -538,9 +573,12 @@ class Runner:
                     store.emit("verification_finished", attempt=attempt, passed=passed, checks=check_evidence)
                     self.phase("running")
                     if passed:
-                        return await finish(Status.COMPLETED, "configured_checks_passed", reply.content)
-                    if final_response_only or attempt >= config.max_verification_attempts:
-                        return await finish(Status.VERIFICATION_FAILED, "configured_checks_failed", reply.content)
+                        outcome = (Status.COMPLETED, "configured_checks_passed", reply.content)
+                        break
+                    if (final_response_only or attempt >= config.max_verification_attempts
+                            or not recovery.can_retry_checks(checks)):
+                        outcome = (Status.VERIFICATION_FAILED, "configured_checks_failed", reply.content)
+                        break
                     context.notices.append({"role": "user", "content": "Executor verification failed. Correct the work and plan if possible, "
                                     "then give a new final answer; shell checks use the same Docker policy and one-use approval. Evidence: "
                                     + json.dumps(check_evidence, ensure_ascii=False)})
@@ -557,7 +595,8 @@ class Runner:
                     group.append({"role": "tool", "tool_call_id": call.id,
                                      "content": json.dumps(result.wire(), ensure_ascii=False)})
                 await save_group(group)
-            raise Halt(Status.BUDGET_EXCEEDED, "turn_limit")
+            else:
+                raise Halt(Status.BUDGET_EXCEEDED, "turn_limit")
         except Halt as halt:
             return await finish(halt.status, halt.reason)
         except SessionError as error:
@@ -578,3 +617,6 @@ class Runner:
         except Exception:
             # 未知异常只记录固定错误码，避免原始异常中的传输凭据进入运行记录。
             return await finish(Status.FAILED, "internal_error")
+        else:
+            # 收尾只执行一次，存储故障不能重新进入运行异常处理并改写终态。
+            return await finish(*outcome)

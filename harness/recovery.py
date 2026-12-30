@@ -15,7 +15,7 @@ REPAIRABLE_MODEL_ERRORS = {"model_invalid_json", "model_invalid_response", "mode
                            "model_incomplete_response", "model_tool_call_limit", "duplicate_tool_call_id"}
 UNCERTAIN_ERRORS = {"file_access_error", "tool_timeout", "tool_execution_error",
                     "docker_start_or_control_error", "docker_cli_timeout_or_output_limit", "docker_execution_uncertain",
-                    "shell_timeout", "shell_command_failed", "container_create_failed"}
+                    "shell_timeout", "shell_oom_killed", "shell_command_failed", "container_create_failed"}
 
 
 class Recovery:
@@ -25,6 +25,7 @@ class Recovery:
         self.files = files
         self.rejected = set()
         self.uncertain_commands = set()
+        self.failed_checks = set()
         self.uncertain_paths = set()
         self.unresolved = {}
         self.last_failure = None
@@ -46,24 +47,30 @@ class Recovery:
         except Exception:
             return None
 
-    def blocked(self, call):
+    def can_retry_checks(self, checks):
+        return all(spec["command"] not in self.uncertain_commands and spec["command"] not in self.rejected
+                   for spec in checks if spec["type"] == "shell")
+
+    def blocked(self, call, *, purpose="task"):
         # 被拒绝的原命令不再提交审批；结果不确定的命令不盲目重放，文件需先重读。
         args = self.args(call)
         if call.name == "run_command":
             command = args.get("command")
             if isinstance(command, str) and command in self.rejected:
                 return ToolResult(False, error="approval_previously_rejected")
-            if isinstance(command, str) and command in self.uncertain_commands:
+            if isinstance(command, str) and (command in self.uncertain_commands
+                                             or purpose != "verification" and command in self.failed_checks):
                 return ToolResult(False, error="side_effect_uncertain_no_replay")
         if call.name == "write_file" and self.path(args.get("path")) in self.uncertain_paths:
             return ToolResult(False, error="side_effect_uncertain_read_required")
         return None
 
-    def observe(self, call, result):
+    def observe(self, call, result, *, purpose="task"):
         # 按实际返回结果更新保护状态；调用成功不能反推之前所有操作都已经成功。
         args = self.args(call)
         path = self.path(args.get("path")) if "path" in args else None
-        if call.name == "read_file" and result.ok and path:
+        if (call.name == "read_file" and result.ok and not result.truncated and path
+                and isinstance(result.data, dict) and result.data.get("sha256")):
             # 重新读取后已有最新内容和哈希，允许模型据此重新决定如何写入该文件。
             self.uncertain_paths.discard(path)
             self.unresolved.pop(path, None)
@@ -77,7 +84,14 @@ class Recovery:
                 self.uncertain_paths.add(path)
                 self.unresolved[path] = description
             elif call.name == "run_command" and isinstance(args.get("command"), str):
-                self.uncertain_commands.add(args["command"])
+                # 只有验收命令明确非零退出，才允许下一轮验收重新走命令策略和审批。
+                confirmed_failure = (purpose == "verification" and result.error == "shell_command_failed"
+                                     and isinstance(result.data, dict) and result.data.get("timed_out") is False
+                                     and type(result.data.get("exit_code")) is int and result.data["exit_code"] != 0)
+                if confirmed_failure:
+                    self.failed_checks.add(args["command"])
+                else:
+                    self.uncertain_commands.add(args["command"])
                 self.unresolved["command:" + args["command"]] = description
         if result.ok:
             if call.name not in {"update_plan", "update_memory"}:

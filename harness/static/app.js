@@ -14,14 +14,17 @@ const statuses = {running: "运行中", verifying: "正在检查", awaiting_appr
 const activeStatuses = new Set(["running", "verifying", "awaiting_approval", "cancelling"]);
 statuses.awaiting_user = "等待你的回答";
 activeStatuses.add("awaiting_user");
-const reasons = {configured_checks_failed: "配置检查未全部通过，详见检查证据。", repeated_tool_failure: "连续相同工具失败达到上限，已停止派发。", tool_call_limit: "工具调用总预算已耗尽。", process_termination_unconfirmed: "Docker 客户端或容器清理未确认；已停止后续操作，请核查 sandbox.json 中的资源。", turn_limit: "已达到模型交互轮数上限，未收到有效的最终答复。请查看执行轨迹；需要继续时可调整 max_turns 后发起新任务。", model_call_limit: "已达到模型请求次数上限（包含重试），未收到最终答复。", total_timeout: "已达到本次运行的总时长上限。", input_char_limit: "模型输入超过上下文字符预算。", model_request_timeout: "模型请求超时，有限重试后仍未成功。"};
+const reasons = {configured_checks_failed: "配置检查未全部通过，详见检查证据。", repeated_tool_failure: "连续相同工具失败达到上限，已停止派发。", tool_call_limit: "剩余工具预算不足，已阻止整批调用。", process_termination_unconfirmed: "Docker 客户端或容器清理未确认；已停止后续操作，请核查 sandbox.json 中的资源。", turn_limit: "已达到模型交互轮数上限，未收到有效的最终答复。请查看执行轨迹；需要继续时可调整 max_turns 后发起新任务。", model_call_limit: "已达到模型请求次数上限（包含重试），未收到最终答复。", total_timeout: "已达到本次运行的总时长上限。", input_char_limit: "模型输入超过上下文字符预算。", model_request_timeout: "模型请求超时，有限重试后仍未成功。"};
 Object.assign(reasons, {
+  session_pending_mismatch: "工具反馈与待处理的调用不一致，已保留原记录并停止运行。",
+  workspace_collection_incomplete: "产物扫描未完成，无法确认最终结果。请查看工作区清单。",
+  verified_file_changed: "受检文件在验收后发生变化或被删除，最终产物未通过核对。",
   model_completion_token_limit: "模型生成达到单次 token 上限，响应被截断。",
   completion_token_limit: "模型生成达到单次 token 上限，未取得完整答复。可调整 max_completion_tokens 后重新运行。",
   model_incomplete_response: "模型返回了未完成的响应，请查看错误事件与配置。",
   model_content_filtered: "模型服务过滤了响应，未取得可用答复。",
 });
-const eventNames = {workspace_prepared: "材料已复制", workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
+const eventNames = {verified_file_changed: "受检文件已变化", workspace_prepared: "材料已复制", workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
 Object.assign(eventNames, {network_request: "发送网络请求", network_response: "收到网络响应", network_error: "网络错误",
   network_retry_scheduled: "网络请求重试", network_operation: "联网工具结束", model_concise_answer_requested: "请求精简收尾"});
 Object.assign(eventNames, {user_question_requested: "等待用户回答", user_answer_received: "已接收回答",
@@ -84,7 +87,7 @@ function controls() {
   $("reset-task").disabled = posting;
   $("workspace").disabled = posting;
   $("history").disabled = posting;
-  $("cancel").disabled = posting || !snapshot || !activeStatuses.has(snapshot.status) || snapshot.status === "cancelling";
+  $("cancel").disabled = posting || !snapshot || !activeStatuses.has(snapshot.status) || snapshot.finalizing || snapshot.status === "cancelling";
   const pending = snapshot && snapshot.approval && snapshot.approval.status === "pending" && snapshot.status === "awaiting_approval";
   $("approve").disabled = posting || !pending;
   $("reject").disabled = posting || !pending;
@@ -421,7 +424,7 @@ function render(value) {
   const metadata = value.metadata || {}, result = value.result, config = metadata.config || {};
   renderSources(value.network || result?.network, result?.citation_check);
   text("status", statuses[value.status] || value.status);
-  text("overview-badge", value.status === "unverified" ? "未验证" : statuses[value.status] || value.status);
+  text("overview-badge", value.finalizing ? "正在保存结果" : value.status === "unverified" ? "未验证" : statuses[value.status] || value.status);
   $("overview-badge").dataset.status = value.status;
   $("status-symbol").dataset.state = value.status;
   text("status-symbol", value.status === "completed" ? "✓" : ["failed", "verification_failed", "budget_exceeded"].includes(value.status) ? "!" : activeStatuses.has(value.status) ? "◌" : "○");
@@ -482,6 +485,7 @@ function render(value) {
   text("verification", value.checks.verified ? "仅所配置检查项通过；其他需求仍需核对。" : value.checks.note);
   const attention = $("attention");
   const issues = [];
+  if (result?.answer && !result.verified && reasons[result.reason]) issues.push(reasons[result.reason]);
   const failed = result?.operations?.filter(row => row.ok === false) || [];
   if (failed.length) issues.push("工具失败 " + failed.length + " 次，涉及 " + [...new Set(failed.map(row => row.name))].join("、"));
   if (result?.unfinished_steps?.length) issues.push("计划中仍有 " + result.unfinished_steps.length + " 步未标记完成");
@@ -602,6 +606,9 @@ function eventHint(event) {
   if (event.type === "tool_responded" && data.result) hint += " · " + (data.result.ok ? "成功" : "失败") + (data.result.error ? " · " + data.result.error : "");
   if (event.type === "network_operation") hint = data.name + " · " + data.elapsed_seconds + " 秒 · " + (data.error || "成功");
   if (event.type === "plan_updated") hint = data.reason || "";
+  if (event.type === "tool_dispatch_blocked" && data.reason === "tool_call_limit") {
+    hint = (data.purpose === "verification" ? "验收" : "任务") + "需要 " + data.requested + " 次调用，剩余 " + data.remaining + " 次";
+  }
   if (event.type === "model_retry_scheduled") hint = data.delay_seconds + " 秒后重试";
   if (event.type === "model_error") hint = reasons[data.code] || data.code;
   if (event.type === "context_history_limited") hint = "保留近期交互，省略 " + data.omitted_turns + " 轮旧历史";

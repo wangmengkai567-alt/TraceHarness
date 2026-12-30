@@ -33,17 +33,20 @@ class ModelCalls:
                                for key in ("prompt_tokens", "completion_tokens", "total_tokens")},
         }
 
+    def _require_budget(self, summarizing: bool) -> None:
+        # 摘要的每次重试都要为最终回答留一次调用。
+        if summarizing and self.config.max_model_calls - self.count < 2:
+            raise Halt(Status.BUDGET_EXCEEDED, "summary_model_call_reserve")
+        if self.count >= self.config.max_model_calls:
+            raise Halt(Status.BUDGET_EXCEEDED, "model_call_limit")
+
     async def request(self, messages, tools, *, turn: int, input_tokens: int,
                       final: bool = False, summary: dict | None = None, groups=()) -> ModelReply:
         summarizing = summary is not None
         purpose = "summary" if summarizing else "model"
         for attempt in range(1, self.config.max_retries + 2):
             self.check()
-            # 摘要的每次重试都要为最终回答留一次调用。
-            if summarizing and self.config.max_model_calls - self.count < 2:
-                raise Halt(Status.BUDGET_EXCEEDED, "summary_model_call_reserve")
-            if self.count >= self.config.max_model_calls:
-                raise Halt(Status.BUDGET_EXCEEDED, "model_call_limit")
+            self._require_budget(summarizing)
             if summarizing:
                 self.summary_calls += 1
             identity = {"model_call": self.count + 1, "turn": turn, "attempt": attempt}
@@ -67,6 +70,8 @@ class ModelCalls:
                                 elapsed_ms=row["elapsed_ms"], max_completion_tokens=self.config.max_completion_tokens)
                 if not error.retryable or attempt > self.config.max_retries:
                     raise
+                # 没有下一次请求额度时立即结束，避免空等退避时间或误报总超时。
+                self._require_budget(summarizing)
                 delay = self.config.retry_base_seconds * 2 ** (attempt - 1)
                 self.store.emit(purpose + "_retry_scheduled", **identity, delay_seconds=delay)
                 code = "summary_retry_timeout" if summarizing else "retry_wait_timeout"

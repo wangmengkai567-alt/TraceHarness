@@ -28,9 +28,10 @@ class Sandbox:
         self.image = None
         self.blocked = False
 
-    async def call(self, *args, timeout=30, limit=262144, execution=False):
+    async def call(self, *args, timeout=30, limit=262144, execution=False, audit=None):
+        emit = self.store.emit if audit is None else audit
         result = await run_process([DOCKER, *args], self.store.directory, timeout, limit,
-                                   lambda kind, **data: self.store.emit("docker_cli_" + kind, **data))
+                                   lambda kind, **data: emit("docker_cli_" + kind, **data))
         if not execution and (result["timed_out"] or result["truncated"]):
             raise SandboxError("docker_cli_timeout_or_output_limit")
         return result
@@ -58,9 +59,9 @@ class Sandbox:
         self.store.emit("sandbox_preflight", image=IMAGE, image_id=self.image)
         return self.image
 
-    async def lookup(self, record):
+    async def lookup(self, record, *, audit=None):
         result = await self.call("container", "ls", "-a", "--no-trunc", "--filter",
-                                 "name=^/" + record["name"] + "$", "--format", "{{.ID}}")
+                                 "name=^/" + record["name"] + "$", "--format", "{{.ID}}", audit=audit)
         if result["exit_code"]:
             raise SandboxError("docker_inventory_failed")
         ids = result["output"].split()
@@ -68,7 +69,7 @@ class Sandbox:
             return None
         if len(ids) != 1:
             raise SandboxError("container_identity_ambiguous")
-        result = await self.call("inspect", ids[0])
+        result = await self.call("inspect", ids[0], audit=audit)
         if result["exit_code"]:
             raise SandboxError("container_inspect_failed")
         info = json.loads(result["output"])[0]
@@ -79,20 +80,42 @@ class Sandbox:
         return info
 
     async def cleanup(self, record):
+        audit_error = None
+
+        def audit(kind, **data):
+            # CLI 进程事件写入失败也必须继续核验归属、删除容器并复查。
+            nonlocal audit_error
+            try:
+                self.store.emit(kind, **data)
+            except OSError as error:
+                audit_error = error
+
         try:
-            self.save(record, "cleaning")
-            info = await self.lookup(record)
+            try:
+                self.save(record, "cleaning")
+            except OSError as error:
+                audit_error = error
+            info = await self.lookup(record, audit=audit)
             if info:
-                result = await self.call("rm", "--force", info["Id"])
+                result = await self.call("rm", "--force", info["Id"], audit=audit)
                 if result["exit_code"]:
                     raise SandboxError("container_remove_failed")
-            if await self.lookup(record) is not None:
+            if await self.lookup(record, audit=audit) is not None:
                 raise SandboxError("container_still_present")
-            self.save(record, "removed")
         except BaseException:
             self.blocked = True
-            self.save(record, "cleanup_failed")
+            try:
+                self.save(record, "cleanup_failed")
+            except OSError as error:
+                raise TerminationUnconfirmed() from error
             raise TerminationUnconfirmed() from None
+        try:
+            self.save(record, "removed")
+            if audit_error is not None:
+                raise audit_error
+        except OSError as error:
+            self.blocked = True
+            raise TerminationUnconfirmed() from error
 
     async def execute(self, spec, output_limit):
         if self.blocked:
