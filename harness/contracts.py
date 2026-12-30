@@ -78,3 +78,9 @@ class ModelError(Exception):
         self.usage = {key: value for key, value in (usage or {}).items()
                       if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
                       and type(value) is int and value >= 0}
+
+
+class Halt(Exception):
+    def __init__(self, status: Status, reason: str):
+        super().__init__(reason)
+        self.status, self.reason = status, reason

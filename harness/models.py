@@ -21,19 +21,20 @@ class Model(Protocol):
 
 def parse_reply(payload: dict, config: Config) -> ModelReply:
     # 仅接受第一条 assistant 回复，规范化用量，并拒绝不完整或格式非法的工具调用。
+    usage = {}
     try:
         if not isinstance(payload, dict):
             raise ValueError
+        raw_usage = payload.get("usage") or {}
+        if not isinstance(raw_usage, dict):
+            raise ValueError
+        usage = {key: value for key, value in raw_usage.items()
+                 if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
+                 and type(value) is int and value >= 0}
         choice = payload["choices"][0]
         message = choice["message"]
         if message.get("role") != "assistant":
             raise ValueError
-        usage = payload.get("usage") or {}
-        if not isinstance(usage, dict):
-            raise ValueError
-        usage = {key: value for key, value in usage.items()
-                 if key in {"prompt_tokens", "completion_tokens", "total_tokens"}
-                 and type(value) is int and value >= 0}
         reason = choice["finish_reason"]
         # length 表示生成被截断，不能把残缺文本或参数交给工具；用量仍随错误返回。
         if reason == "length":
@@ -49,7 +50,7 @@ def parse_reply(payload: dict, config: Config) -> ModelReply:
         if not isinstance(raw_calls, list):
             raise ValueError
         if len(raw_calls) > config.max_tool_calls_per_turn:
-            raise ModelError("model_tool_call_limit")
+            raise ModelError("model_tool_call_limit", usage=usage)
         calls = []
         # arguments 暂不解析为具体参数；这里只验证协议，业务参数交给对应工具校验。
         for item in raw_calls:
@@ -61,7 +62,7 @@ def parse_reply(payload: dict, config: Config) -> ModelReply:
                 raise ValueError
             calls.append(call)
         if len({call.id for call in calls}) != len(calls):
-            raise ModelError("duplicate_tool_call_id")
+            raise ModelError("duplicate_tool_call_id", usage=usage)
         reply = ModelReply(content, tuple(calls), usage, reason)
         # Bound what the harness retains and forwards, not vendor-only reasoning/metadata.
         # The complete raw response still has its independent HTTP byte limit.
@@ -71,10 +72,10 @@ def parse_reply(payload: dict, config: Config) -> ModelReply:
         if reason == "tool_calls" and not calls:
             raise ValueError
         if not calls and not (content and content.strip()):
-            raise ModelError("model_empty_response")
+            raise ModelError("model_empty_response", usage=usage)
         return reply
     except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
-        raise ModelError("model_invalid_response") from exc
+        raise ModelError("model_invalid_response", usage=usage) from exc
 
 
 class OpenAICompatibleModel:

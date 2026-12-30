@@ -14,4 +14,11 @@ docs/
 HARNESS_MVP_IMPLEMENTATION_PLAN.md
 HARNESS_MVP_PLAN.md
 AGENTS.md
-tests/
+# Ship the repeatable regression suite. Local live-provider scripts stay private.
+/tests/*
+!/tests/__init__.py
+!/tests/test_*.py
+!/tests/test_web_ui.js
+!/tests/*_support.py
+!/tests/fakes.py
+!/tests/stage_six_server.py

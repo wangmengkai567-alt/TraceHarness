@@ -21,8 +21,10 @@ from fastapi.responses import JSONResponse, Response
 
 from .config import Config
 from .models import OpenAICompatibleModel
+from .verification import combine_checks
 from .runner import Runner
-from .store import RUN_ID, RUN_ID_PATTERN, RunStore, utc_now
+from .store import RUN_ID_PATTERN, RunStore, utc_now
+from .reports import compare_runs, read_json, recent_runs, run_folder
 from .workspace import input_names, ordinary
 from .files import FileError, digest
 from .sandbox import recover
@@ -68,14 +70,6 @@ class ActiveRun:
     request_signature: str | None = None
 
 
-def read_json(path: Path, fallback=None):
-    # 尚未生成的快照返回默认值；JSON 损坏等其他错误保留给上层处理。
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return fallback
-
-
 class RunManager:
     """同一时刻只运行一个任务，所有状态修改都发生在服务端事件循环内。"""
 
@@ -105,19 +99,29 @@ class RunManager:
 
     def folder(self, run_id: str) -> Path:
         # 从受校验的运行 ID 定位记录目录，拒绝符号链接及越出记录根目录的路径。
-        if not RUN_ID.fullmatch(run_id):
-            raise APIError(400, "invalid_run_id")
-        folder = self.root / run_id
-        if not folder.is_dir() or folder.is_symlink() or not (folder / "metadata.json").is_file():
-            raise APIError(404, "run_not_found")
-        if not folder.resolve().is_relative_to(self.root):
-            raise APIError(404, "run_not_found")
-        return folder
+        try:
+            return run_folder(self.root, run_id)
+        except ValueError:
+            raise APIError(400, "invalid_run_id") from None
+        except FileNotFoundError:
+            raise APIError(404, "run_not_found") from None
+
+    def live(self, run_id):
+        record = self.active
+        if record and record.store.run_id == run_id and record.job and not record.job.done():
+            return record
+        return None
+
+    def transient_status(self, run_id):
+        record = self.live(run_id)
+        if record is None:
+            return "interrupted"
+        return "cancelling" if record.cancel.is_set() else record.status
 
     def current(self, run_id: str) -> ActiveRun:
         # 取消、审批和回答只允许操作当前仍在执行的任务。
-        record = self.active
-        if not record or record.store.run_id != run_id or not record.job or record.job.done():
+        record = self.live(run_id)
+        if not record:
             raise APIError(409, "run_not_active")
         return record
 
@@ -137,7 +141,7 @@ class RunManager:
         self.root_lock.require(self.root)
         if self.process_control_blocked:
             raise APIError(409, "process_termination_unconfirmed_restart_required")
-        if set(body) - {"task", "workspace", "mode", "input_files", "session_id", "request_id"}:
+        if set(body) - {"task", "workspace", "mode", "input_files", "session_id", "request_id", "checks"}:
             raise APIError(400, "unknown_fields")
         task, workspace, mode = body.get("task"), body.get("workspace"), body.get("mode", "model")
         if not isinstance(task, str) or not task.strip() or len(task) > self.config.max_input_chars:
@@ -155,8 +159,16 @@ class RunManager:
             names = input_names(path, body.get("input_files", []))
         except (FileError, OSError):
             raise APIError(400, "invalid_input_files") from None
-        signature = digest(json.dumps({"task": task, "input_files": names}, ensure_ascii=False,
-                                      sort_keys=True).encode("utf-8"))
+        # Web 只可追加文件断言，不能移除服务配置的检查或注入验收命令。
+        extra = body.get("checks", [])
+        if mode != "model" and "checks" in body:
+            raise APIError(400, "invalid_task_checks")
+        try:
+            combined = combine_checks(self.config, extra)
+        except ValueError:
+            raise APIError(400, "invalid_task_checks") from None
+        signature = digest(json.dumps({"task": task, "input_files": names, "checks": combined},
+                                      ensure_ascii=False, sort_keys=True).encode("utf-8"))
         session_id, request_id = body.get("session_id"), body.get("request_id")
         if mode == "model":
             from .sessions import SESSION_ID
@@ -190,12 +202,12 @@ class RunManager:
         record = ActiveRun(store, session_id=session_id, request_id=request_id, request_signature=signature)
         self.active = record
         if mode == "model":
-            self.track(record, self.run_model(record, task, path, model, names, session_id, request_id))
+            self.track(record, self.run_model(record, task, path, model, names, extra))
         else:
             self.track(record, self.run_demo(record, task, path))
         return {"run_id": store.run_id}
 
-    async def run_model(self, record: ActiveRun, task: str, workspace: Path, model, names, session_id, request_id):
+    async def run_model(self, record: ActiveRun, task: str, workspace: Path, model, names, checks):
         # 把 Web 的审批等待函数、阶段状态回调和取消事件注入 Runner。
         try:
             runner = Runner(self.config, model, secrets=self.secrets,
@@ -204,8 +216,10 @@ class RunManager:
                             phase=lambda value: setattr(record, "status", value))
             result = await runner.run(
                 task, workspace, record.cancel, store=record.store, input_files=names,
-                sessions=self.sessions, session_id=session_id, session_owner=self.owner, request_id=request_id,
-                request_signature=record.request_signature, root_lock=self.root_lock)
+                sessions=self.sessions, session_id=record.session_id, session_owner=self.owner,
+                request_id=record.request_id,
+                request_signature=record.request_signature, root_lock=self.root_lock,
+                task_checks=checks)
             self.process_control_blocked = runner.termination_unconfirmed
             record.status = result["status"]
         except asyncio.CancelledError:
@@ -406,14 +420,12 @@ class RunManager:
         # 将磁盘快照与当前活跃状态组合成页面数据；有终态时优先采用终态文件。
         folder = self.folder(run_id)
         result = read_json(folder / "result.json")
-        active = self.active if self.active and self.active.store.run_id == run_id else None
-        live = bool(active and active.job and not active.job.done())
+        active = self.live(run_id)
         metadata = read_json(folder / "metadata.json", {})
         state = read_json(folder / "state.json", {}) or {}
         manifest = read_json(folder / "workspace_manifest.json", {"changes": [], "complete": False,
                             "errors": ["manifest_unavailable"]})
-        return {"run_id": run_id, "status": result["status"] if result else (
-                    "cancelling" if live and active.cancel.is_set() else active.status if live else "interrupted"),
+        return {"run_id": run_id, "status": result["status"] if result else self.transient_status(run_id),
                 "metadata": metadata, "state": state, "rules": read_json(folder / "rules.json"),
                 "result": result, "artifacts": manifest["changes"], "workspace_manifest": manifest,
                 "sandbox": read_json(folder / "sandbox.json", {"containers": []}),
@@ -425,8 +437,8 @@ class RunManager:
                            "note": ("仅所配置检查项通过，不代表全部需求已验证。" if result and result.get("verified") else
                                     "配置检查未全部通过；请查看检查证据。" if result and result.get("checks") else
                                     "尚未配置或尚未执行结果检查；模型自检可查看工具轨迹。")},
-                "approval": active.approval if live else None,
-                "question": (active.question if live else None)}
+                "approval": active.approval if active else None,
+                "question": (active.question if active else None)}
 
     async def dispatch(self, method: str, path: str, body=None):
         # 业务路由：运行列表/详情、启动、事件增量、取消、审批；不负责 HTTP 安全校验。
@@ -454,24 +466,28 @@ class RunManager:
                 doc["last_run"]["status"] = "interrupted"
             return self.sessions.public(doc)
         if method == "GET" and path == "/api/runs":
-            runs = []
-            for folder in sorted(self.root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-                if RUN_ID.fullmatch(folder.name) and folder.is_dir() and (folder / "metadata.json").is_file():
-                    try:
-                        snapshot = self.snapshot(folder.name)
-                        runs.append({"run_id": folder.name, "status": snapshot["status"],
-                                     "task": snapshot["metadata"].get("task", "")[:160]})
-                    except (OSError, ValueError, APIError):
-                        continue
-                if len(runs) >= 100:
-                    break
-            return {"runs": runs}
+            rows = await asyncio.to_thread(recent_runs, self.root)
+            return {"runs": [{**row, "status": row["status"] or self.transient_status(row["run_id"])}
+                             for row in rows]}
         if method == "POST" and path == "/api/runs":
             return await self.start(body)
         match = re.fullmatch(rf"/api/runs/({RUN_ID_PATTERN})(?:/(.*))?", path)
         if not match:
             raise APIError(404, "not_found")
         run_id, action = match.groups()
+        if method == "GET" and action and action.startswith("compare/"):
+            try:
+                return await asyncio.to_thread(compare_runs, self.root, action.removeprefix("compare/"), run_id)
+            except FileNotFoundError:
+                raise APIError(404, "run_not_found") from None
+            except json.JSONDecodeError:
+                raise APIError(409, "invalid_run_report") from None
+            except ValueError as error:
+                code = str(error)
+                if code not in {"invalid_run_id", "demo_not_comparable", "select_different_runs",
+                                "run_not_finished", "run_id_mismatch"}:
+                    raise APIError(409, "invalid_run_report") from None
+                raise APIError(400, code) from None
         if method == "GET" and action and action.startswith("artifact?"):
             folder = self.folder(run_id)
             if not (folder / "result.json").is_file():
@@ -503,7 +519,7 @@ class RunManager:
             cursor = action.removeprefix("events?after=")
             if not cursor.isascii() or not cursor.isdigit() or len(cursor) > 12:
                 raise APIError(400, "invalid_cursor")
-            return self.events(self.folder(run_id), int(cursor))
+            return await asyncio.to_thread(self.events, self.folder(run_id), int(cursor))
         if method == "POST" and action == "cancel":
             if body:
                 raise APIError(400, "unexpected_body")
@@ -598,15 +614,17 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
         # 同源页面先获取令牌和默认工作目录，后续 API 调用通过请求头携带令牌。
         return {"token": token, "default_workspace": str(Path.cwd()),
                 "process_control_blocked": manager.process_control_blocked,
+                "model": manager.config.model, "check_ids": [item["id"] for item in manager.config.checks],
                 "network_enabled": manager.config.network_enabled,
                 "network_available": manager.config.network_enabled and bool(os.environ.get("TAVILY_API_KEY"))}
 
     @app.api_route("/{path:path}", methods=["GET", "POST"])
     async def route(request: Request, path: str):
-        # 静态资源仅映射三个固定路径，其他请求在读取有界 JSON 后交给业务路由。
+        # 静态资源仅映射固定路径，其他请求在读取有界 JSON 后交给业务路由。
         url = "/" + path
-        if request.method == "GET" and url in {"/", "/app.js", "/style.css"}:
+        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/style.css"}:
             name, mime = {"/": ("index.html", "text/html"),
+                          "/review.js": ("review.js", "text/javascript"),
                           "/app.js": ("app.js", "text/javascript"),
                           "/style.css": ("style.css", "text/css")}[url]
             return Response((STATIC / name).read_bytes(), media_type=mime)

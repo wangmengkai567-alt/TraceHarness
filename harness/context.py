@@ -69,7 +69,7 @@ class TaskContext:
         finding = {"type": "object", "properties": {
             "text": string, "source": string, "kind": {"type": "string", "enum": ["fact", "hypothesis"]}},
             "required": ["text", "source", "kind"], "additionalProperties": False}
-        return [FileTools.schema("update_plan", "Replace current plan; explain every revision.",
+        return [FileTools.schema("update_plan", "Replace the whole plan. Repeat id, goal, status and completion_condition for every step, including unchanged ones. Explain revisions.",
                                  {"steps": {"type": "array", "items": step}, "reason": string},
                                  ["steps", "reason"]),
                 FileTools.schema("update_memory", "Replace task memory; facts are model-recorded observations, not executor verification.",
@@ -95,9 +95,13 @@ class TaskContext:
                 if not isinstance(steps, list) or not steps or len(steps) > 50:
                     raise ValueError
                 ids = set()
-                for step in steps:
-                    if not isinstance(step, dict) or set(step) != {"id", "goal", "status", "completion_condition"}:
-                        raise ValueError
+                fields = {"id", "goal", "status", "completion_condition"}
+                for index, step in enumerate(steps):
+                    if not isinstance(step, dict) or set(step) != fields:
+                        return ToolResult(False, error="invalid_state_arguments", data={
+                            "field": f"steps[{index}]", "required": sorted(fields),
+                            "hint": "Replace the whole plan with all required fields on every step.",
+                        })
                     if not all(nonempty(v) for v in step.values()) or step["status"] not in {
                             "pending", "in_progress", "completed", "blocked"} or step["id"] in ids:
                         raise ValueError

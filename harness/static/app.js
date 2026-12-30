@@ -21,7 +21,7 @@ Object.assign(reasons, {
   model_incomplete_response: "模型返回了未完成的响应，请查看错误事件与配置。",
   model_content_filtered: "模型服务过滤了响应，未取得可用答复。",
 });
-const eventNames = {verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
+const eventNames = {workspace_prepared: "材料已复制", workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
 Object.assign(eventNames, {network_request: "发送网络请求", network_response: "收到网络响应", network_error: "网络错误",
   network_retry_scheduled: "网络请求重试", network_operation: "联网工具结束", model_concise_answer_requested: "请求精简收尾"});
 Object.assign(eventNames, {user_question_requested: "等待用户回答", user_answer_received: "已接收回答",
@@ -81,6 +81,9 @@ function controls() {
   $("new-session").disabled = posting || active;
   $("continue-session").disabled = posting || active || !snapshot?.metadata?.session_id;
   $("demo").disabled = posting || active;
+  $("reset-task").disabled = posting;
+  $("workspace").disabled = posting;
+  $("history").disabled = posting;
   $("cancel").disabled = posting || !snapshot || !activeStatuses.has(snapshot.status) || snapshot.status === "cancelling";
   const pending = snapshot && snapshot.approval && snapshot.approval.status === "pending" && snapshot.status === "awaiting_approval";
   $("approve").disabled = posting || !pending;
@@ -207,10 +210,96 @@ $("memory-form").addEventListener("submit", (event) => {
     await mutateMemory(editingMemory ? "update" : "create", context, fields);
   });
 });
+const tabs = ["answer", "review", "files", "trace", "tools", "context"];
+let serviceChecks = [], checkRows = [], finishedReading = false;
+let observedCalls = 0, observedTools = 0;
+
+function countInputs() {
+  text("input-count", $("input-files").value.split(/\r?\n/).filter(line => line.trim()).length);
+}
+function countChecks() {
+  const count = serviceChecks.length + checkRows.length;
+  text("check-count", count);
+  $("add-check").disabled = count >= 20;
+}
+function addCheck(spec = {}) {
+  if (serviceChecks.length + checkRows.length >= 20) return;
+  const box = node("div", "check-editor"), type = node("select"), path = node("input");
+  const pointer = node("input"), expected = node("textarea"), remove = node("button", "text-button", "移除");
+  const top = node("div", "actions");
+  for (const [value, label] of [["file_contains", "文本包含"], ["json_value", "JSON 字段值"]]) {
+    const option = node("option", "", label); option.value = value; type.append(option);
+  }
+  type.value = spec.type || "file_contains";
+  type.setAttribute("aria-label", "检查类型");
+  path.value = spec.path || ""; path.placeholder = "文件相对路径"; path.required = true;
+  pointer.value = spec.pointer || ""; pointer.placeholder = "指针，如 /items/0/price"; pointer.maxLength = 512;
+  expected.value = spec.text || ""; expected.maxLength = 4000; expected.required = true; expected.rows = 2;
+  path.setAttribute("aria-label", "验收文件相对路径");
+  pointer.setAttribute("aria-label", "JSON 指针，留空表示根节点");
+  expected.setAttribute("aria-label", "预期值");
+  function switchType() {
+    pointer.hidden = type.value !== "json_value";
+    expected.placeholder = pointer.hidden ? "应包含的文本" : 'JSON 标量，如 315、true 或 "完成"';
+  }
+  switchType();
+  type.addEventListener("change", switchType);
+  box.addEventListener("input", () => { formDirty = true; });
+  const row = {type, path, pointer, expected};
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    checkRows = checkRows.filter(item => item !== row);
+    formDirty = true; box.remove(); countChecks();
+  });
+  top.append(type, remove); box.append(top, path, pointer, expected);
+  $("check-list").append(box); checkRows.push(row); countChecks();
+}
+function taskChecks() {
+  let id = 0;
+  return checkRows.map(row => {
+    do { id++; } while (serviceChecks.includes("task-" + id));
+    const item = {id: "task-" + id, type: row.type.value, path: row.path.value.trim(), text: row.expected.value};
+    if (item.type === "json_value") item.pointer = row.pointer.value;
+    return item;
+  });
+}
+function setExample(kind) {
+  const order = kind === "json";
+  const checks = order ? [{type: "json_value", path: "order.json", pointer: "/total", text: "315"}] :
+    ["## 已完成", "## 待跟进"].map(text => ({path: "handoff.md", text}));
+  if (serviceChecks.length + checks.length > 20) return error("服务配置已占用检查名额，无法载入完整示例。");
+  if (($("task").value || checkRows.length || $("input-files").value) && !window.confirm("用示例替换当前目标、文件列表和任务验收条件？")) return;
+  formDirty = true;
+  $("task").value = order
+    ? "先记录计划。用加法工具算出 47 和 58 两批订单的总件数，再用乘法工具将结果乘以单价 3。把件数 quantity、单价 unit_price 和总金额 total 以数字写入 order.json，最后简要报告结果。"
+    : "在 handoff.md 中编写项目交接清单，使用二级标题「已完成」和「待跟进」。已完成订单导入，待跟进异常订单复核。最后概括文件内容。";
+  $("input-files").value = ""; countInputs();
+  text("task-count", $("task").value.length + " 字");
+  $("check-list").replaceChildren(); checkRows = [];
+  checks.forEach(addCheck); $("check-options").open = true;
+  $("task").focus();
+}
+$("input-files").addEventListener("input", () => { formDirty = true; countInputs(); });
+$("add-check").addEventListener("click", () => { formDirty = true; addCheck(); });
+$("example-json").addEventListener("click", () => setExample("json"));
+$("example-text").addEventListener("click", () => setExample("text"));
+$("baseline").addEventListener("change", () => void compareSelected());
+$("open-review").addEventListener("click", () => setTab("review", true));
+$("history-search").addEventListener("input", renderHistory);
+$("reset-task").addEventListener("click", () => {
+  if (formDirty && ($("task").value || checkRows.length || $("input-files").value) && !window.confirm("清空当前任务草稿并开始新任务？运行记录会保留。")) return;
+  $("task").value = ""; $("input-files").value = ""; text("task-count", "0 字");
+  $("check-list").replaceChildren(); checkRows = []; countChecks(); countInputs();
+  $("check-options").open = false; $("material-options").open = false;
+  currentSession = null; pendingRunRequest = null; formDirty = false; prefilledRun = "";
+  text("session-state", "先新建会话，或从历史任务继续。");
+  select(""); $("workspace").focus();
+});
+
 function setTab(name, focus = false) {
-  if (!["answer", "files", "trace", "tools", "context"].includes(name)) return;
+  if (!tabs.includes(name)) return;
   activeTab = name;
-  for (const key of ["answer", "files", "trace", "tools", "context"]) {
+  for (const key of tabs) {
     $("tab-" + key).setAttribute("aria-selected", String(key === name));
     $("tab-" + key).tabIndex = key === name ? 0 : -1;
     $("panel-" + key).hidden = key !== name;
@@ -326,6 +415,9 @@ function emptyAnswer(title, description) {
 }
 function render(value) {
   snapshot = value;
+  $("examples").hidden = true; $("answer-toolbar").hidden = false; $("verification-note").hidden = false;
+  text("result-heading", value.metadata?.mode === "approval_demo" ? "审批演练" : "任务结果");
+  renderReview(value);
   const metadata = value.metadata || {}, result = value.result, config = metadata.config || {};
   renderSources(value.network || result?.network, result?.citation_check);
   text("status", statuses[value.status] || value.status);
@@ -333,11 +425,11 @@ function render(value) {
   $("overview-badge").dataset.status = value.status;
   $("status-symbol").dataset.state = value.status;
   text("status-symbol", value.status === "completed" ? "✓" : ["failed", "verification_failed", "budget_exceeded"].includes(value.status) ? "!" : activeStatuses.has(value.status) ? "◌" : "○");
-  text("result-subtitle", metadata.task || "从一个目标开始，让每次执行都有迹可循");
+  text("result-subtitle", metadata.task || "选择示例或填写任务目标");
   $("result-subtitle").title = metadata.task || "";
   text("run-meta", displayRunId(value.run_id)); $("run-meta").title = value.run_id;
   text("metadata", pretty({metadata, sandbox: value.sandbox}));
-  const seconds = result?.elapsed_seconds ?? (metadata.started_at ? (Date.now() - new Date(metadata.started_at).getTime()) / 1000 : undefined);
+  const seconds = result?.elapsed_seconds ?? (metadata.started_at && activeStatuses.has(value.status) ? (Date.now() - new Date(metadata.started_at).getTime()) / 1000 : undefined);
   const plan = value.state?.plan || [], completed = plan.filter((step) => step.status === "completed").length;
   text("result-duration", "耗时 " + duration(seconds) + (plan.length ? " · " + completed + "/" + plan.length + " 步" : ""));
   text("started-at", dateText(metadata.started_at)); text("finished-at", dateText(result?.finished_at)); text("elapsed", duration(seconds));
@@ -383,10 +475,19 @@ function render(value) {
   if (answerKey !== lastAnswerKey) {
     lastAnswerKey = answerKey;
     if (answer) renderAnswer(answer);
+    else if (value.status === "interrupted") emptyAnswer("运行已中断", "未生成最终报告，可以查看已保存的执行轨迹。");
     else emptyAnswer(value.status === "awaiting_user" ? "需要补充信息" : value.status === "awaiting_approval" ? "等待你的决定" : "任务正在执行", "可以查看最新进展，最终回答将在这里呈现。");
   }
   text("answer-label", result ? "本次任务的最终回复" : "等待任务结果");
   text("verification", value.checks.verified ? "仅所配置检查项通过；其他需求仍需核对。" : value.checks.note);
+  const attention = $("attention");
+  const issues = [];
+  const failed = result?.operations?.filter(row => row.ok === false) || [];
+  if (failed.length) issues.push("工具失败 " + failed.length + " 次，涉及 " + [...new Set(failed.map(row => row.name))].join("、"));
+  if (result?.unfinished_steps?.length) issues.push("计划中仍有 " + result.unfinished_steps.length + " 步未标记完成");
+  if (result?.unresolved?.length) issues.push("待确认事项 " + result.unresolved.length + " 项");
+  attention.hidden = !issues.length;
+  text("attention", issues.join(" · "));
   const report = $("completion-report");
   const reportData = result && (result.checks || result.operations) ? {
       status: statuses[value.status] || value.status, reason: result.reason,
@@ -409,19 +510,51 @@ function render(value) {
   const artifacts = $("artifacts"); artifacts.replaceChildren();
   for (const artifact of value.artifacts) {
     const li = node("li");
-    li.append(node("strong", "", artifact.path), node("span", "", (artifact.change || "") + " · " + (artifact.bytes === null ? "已删除" : artifact.bytes + " 字节")), node("small", "", "SHA256 " + artifact.sha256));
+    const label = {added: "新增", modified: "修改", deleted: "删除"}[artifact.change];
+    li.append(node("strong", "", artifact.path), node("span", "", label + (artifact.bytes == null ? "" : " · " + artifact.bytes + " 字节")));
+    if (artifact.sha256) li.append(node("small", "", "SHA256 " + artifact.sha256));
     if (artifact.change !== "deleted" && value.result) {
+      const actions = node("div", "actions"), preview = node("pre");
+      preview.hidden = true;
+      const run = value.run_id;
+      async function loadArtifact() {
+        const response = await fetch("/api/runs/" + run + "/artifact?path=" + encodeURIComponent(artifact.path),
+          {headers: {"X-Harness-Token": token}});
+        if (!response.ok) throw new Error("文件已变化、不可读取或超限");
+        return response.blob();
+      }
       const button = node("button", "", "取回文件");
       button.addEventListener("click", async () => {
         try {
-          const response = await fetch("/api/runs/" + value.run_id + "/artifact?path=" + encodeURIComponent(artifact.path), {headers: {"X-Harness-Token": token}});
-          if (!response.ok) throw new Error("文件已变化、不可读取或超限");
-          const url = URL.createObjectURL(await response.blob());
+          const blob = await loadArtifact();
+          if (selected !== run) return;
+          const url = URL.createObjectURL(blob);
           const link = node("a"); link.href = url; link.download = artifact.path.split("/").pop(); link.click();
           setTimeout(() => URL.revokeObjectURL(url), 1000);
-        } catch (e) { error(e.message); }
+        } catch (e) { if (selected === run) error(e.message); }
       });
-      li.append(button);
+      actions.append(button);
+      if (artifact.bytes <= 65536) {
+        const toggle = node("button", "", "预览文本");
+        toggle.addEventListener("click", async () => {
+          if (!preview.hidden) {
+            preview.hidden = true; toggle.textContent = "预览文本"; return;
+          }
+          toggle.disabled = true;
+          try {
+            const blob = await loadArtifact();
+            const content = new TextDecoder("utf-8", {fatal: true}).decode(await blob.arrayBuffer());
+            if (content.includes("\0")) throw new TypeError();
+            preview.textContent = content || "（空文件）";
+          } catch (e) {
+            preview.textContent = e instanceof TypeError ? "无法预览为 UTF-8 文本。" : e.message;
+          } finally {
+            toggle.disabled = false; preview.hidden = false; toggle.textContent = "收起预览";
+          }
+        });
+        actions.append(toggle);
+      }
+      li.append(actions, preview);
     }
     artifacts.append(li);
   }
@@ -443,9 +576,17 @@ function render(value) {
   text("question-state", question?.status === "answered" ? "回答已接收，正在继续原任务。" :
     question?.status === "expired" ? "问题已过期。" : question?.status === "cancelled" ? "问题已取消。" :
     "等待上限 " + duration(question?.wait_timeout_seconds) + "，计入任务总时限。回答仅补充任务信息。");
-  if (prefilledRun !== value.run_id && !formDirty) {
+  if (prefilledRun !== value.run_id && !formDirty && metadata.mode !== "approval_demo") {
     setWorkspace(metadata.workspace || $("workspace").value);
+    $("check-list").replaceChildren(); checkRows = [];
+    if (serviceChecks.length + (metadata.task_checks?.length || 0) > 20) {
+      error("当前固定检查过多，未载入历史任务条件，请重新配置。");
+    } else {
+      for (const spec of metadata.task_checks || []) addCheck(spec);
+    }
+    countChecks();
     $("input-files").value = (metadata.input_files || []).join("\n");
+    countInputs();
     $("task").value = metadata.task || "";
     text("task-count", $("task").value.length + " 字"); prefilledRun = value.run_id;
   }
@@ -508,6 +649,9 @@ function appendEvent(event) {
   if (["tool_requested", "tool_responded", "tool_dispatch_blocked"].includes(event.type)) {
     appendBounded($("tool-events"), eventDetails(event)); $("tools-empty").hidden = true;
   }
+  if (["model_requested", "summary_requested"].includes(event.type)) observedCalls++;
+  if (event.type === "tool_requested") observedTools++;
+  if (event.type === "tool_batch_rejected") observedTools += event.data.call_ids?.length || 0;
   if (event.type === "model_requested") observedTurn = Math.max(observedTurn, event.data.turn || 0);
   if (!displayedLogs) $("logs").replaceChildren();
   let level = event.type === "plan_updated" ? "STEP" : event.type.startsWith("tool_") ? "TOOL" : "INFO";
@@ -540,7 +684,8 @@ function displayRunId(value) {
   return value.length <= 16 ? value : value.slice(0, 8) + "…" + value.slice(-6);
 }
 function renderHistory() {
-  const historyKey = pretty(runs) + selected;
+  const query = ($("history-search").value || "").trim().toLowerCase();
+  const historyKey = pretty([runs, selected, query]);
   if (historyKey === lastHistoryKey) return;
   lastHistoryKey = historyKey;
   const list = $("history"); list.replaceChildren();
@@ -551,7 +696,19 @@ function renderHistory() {
   }
   list.value = selected;
   const recent = $("recent-runs"); recent.replaceChildren();
-  for (const run of runs.slice(0, 8)) {
+  const matches = runs.filter(run => [run.run_id, run.task, run.model, statuses[run.status]].join(" ").toLowerCase().includes(query));
+  const baseline = $("baseline"), previous = baseline.value;
+  const prompt = node("option", "", "选择基准运行"); prompt.value = ""; baseline.replaceChildren(prompt);
+  for (const run of runs) {
+    if (run.run_id === selected || activeStatuses.has(run.status) || run.status === "interrupted" || run.mode === "approval_demo") continue;
+    const option = node("option", "", run.run_id + " · " + clipped(run.task, 38));
+    option.value = run.run_id; baseline.append(option);
+  }
+  baseline.value = previous || "";
+  if (!baseline.value) $("comparison").replaceChildren();
+  baseline.disabled = baseline.children.length === 1;
+  if (baseline.disabled) prompt.textContent = "暂无其他已结束的模型运行";
+  for (const run of matches) {
     const button = node("button", "recent-run"); button.type = "button"; button.setAttribute("aria-current", String(run.run_id === selected));
     const detail = node("span", "recent-run-text");
     detail.append(node("strong", "", run.task || "未命名任务"), node("small", "", (statuses[run.status] || run.status) + " · " + displayRunId(run.run_id)));
@@ -559,8 +716,8 @@ function renderHistory() {
     button.append(node("span", "recent-run-icon", "▤"), detail, state);
     button.addEventListener("click", () => select(run.run_id)); recent.append(button);
   }
-  if (!runs.length) recent.append(node("p", "empty-note", "任务开始后会保存在这里"));
-  text("history-count", runs.length + " 项");
+  if (!matches.length) recent.append(node("p", "empty-note", query ? "没有匹配的任务" : "任务开始后会保存在这里"));
+  text("history-count", matches.length + " 项");
 }
 async function loadHistory() {
   const value = await api("/api/runs"); runs = value.runs; renderHistory(); controls();
@@ -571,7 +728,7 @@ async function poll() {
   const generation = epoch, run = selected;
   try {
     if (Date.now() >= nextHistory) { await loadHistory(); nextHistory = Date.now() + 3000; }
-    if (!run) return;
+    if (!run || finishedReading || generation !== epoch) return;
     const value = await api("/api/runs/" + run);
     if (generation !== epoch) return;
     render(value);
@@ -582,11 +739,23 @@ async function poll() {
       for (const event of page.events) appendEvent(event);
       cursor = page.cursor; more = page.has_more;
     }
-    error();
+    if (generation !== epoch) return;
+    if (!activeStatuses.has(value.status)) {
+      finishedReading = true;
+      nextHistory = 0;
+    } else {
+      text("stat-calls", observedCalls); text("stat-tools", observedTools);
+      text("turn-progress", observedTurn + " / " + (value.metadata.config?.max_turns ?? "—"));
+    }
   } catch (e) { if (generation === epoch) error("读取失败：" + e.message + "。请检查服务状态或刷新页面；不会自动重新提交任务。"); }
   finally { loading = false; }
 }
 function select(run) {
+  finishedReading = false; observedCalls = 0; observedTools = 0;
+  $("baseline").value = ""; $("comparison").replaceChildren();
+  $("examples").hidden = !!run; $("answer-toolbar").hidden = true; $("verification-note").hidden = true;
+  text("result-heading", "运行工作区"); text("answer-label", "运行结果");
+  lastNetworkKey = ""; $("web-sources").replaceChildren(); renderReview(null);
   epoch++; selected = run; cursor = 0; snapshot = null; seen.clear();
   observedTurn = 0; displayedLogs = 0; lastAnswerKey = ""; lastPlanKey = ""; lastReportKey = "";
   lastRulesContent = null;
@@ -596,7 +765,7 @@ function select(run) {
   for (const id of ["started-at", "finished-at", "elapsed", "turn-progress", "overview-workspace", "overview-model", "run-meta"]) { text(id, "—"); $(id).title = ""; }
   text("status", run ? "读取运行记录…" : "准备就绪"); text("overview-badge", "待运行");
   $("overview-badge").dataset.status = "idle"; $("status-symbol").dataset.state = "idle"; text("status-symbol", "○");
-  text("result-subtitle", "从一个目标开始，让每次执行都有迹可循"); text("result-duration", "等待开始新的任务");
+  text("result-subtitle", "选择示例或填写任务目标"); text("result-duration", "等待开始新的任务");
   $("result-subtitle").title = ""; text("verification", "回答与模型自检会如实记录；未配置通用结果验证器。");
   text("plan-progress", "等待规划"); $("plan-progress-bar").value = 0;
   $("plan").replaceChildren(node("li", "empty-note", "尚无计划，简单问答可直接回答"));
@@ -606,8 +775,8 @@ function select(run) {
   text("long-term-used", "尚无长期记忆注入记录");
   $("approval-section").hidden = true;
   $("question-section").hidden = true; $("user-answer").value = "";
-  $("completion-report").replaceChildren();
-  emptyAnswer(run ? "正在读取运行记录" : "让想法成为结果", run ? "正在恢复本次回答与执行轨迹。" : "在左侧描述你的任务，回答、产物与执行过程会在这里呈现。");
+  $("completion-report").replaceChildren(); $("attention").hidden = true;
+  emptyAnswer(run ? "正在读取运行记录" : "让想法成为结果", run ? "正在恢复本次回答与执行轨迹。" : "从下方示例开始，或在任务配置中定义交付物。");
   localStorage.setItem("harness.run", run);
   window.history.replaceState(null, "", run ? "#" + run : location.pathname);
   $("history").value = run;
@@ -622,6 +791,7 @@ async function submit(mode) {
       workspace: $("workspace").value, input_files: $("input-files").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean), mode};
     if (mode === "model") {
       if (!currentSession) throw new Error("请先新建会话或在历史会话继续");
+      body.checks = taskChecks();
       body.session_id = currentSession.session_id;
       const key = pretty(body);
       if (pendingRunRequest?.key !== key) pendingRunRequest = {key, id: crypto.randomUUID().replaceAll("-", "")};
@@ -629,20 +799,32 @@ async function submit(mode) {
     }
     const value = await api("/api/runs", body);
     pendingRunRequest = null;
-    select(value.run_id); nextHistory = 0;
-  } catch (e) { error("提交失败：" + e.message + "。可查看运行记录确认是否已启动。"); }
+    nextHistory = 0; select(value.run_id);
+  } catch (e) {
+    if (e.message === "invalid_task_checks") {
+      $("check-options").open = true;
+      error("请检查文件相对路径、JSON 指针和标量。字符串值需要英文双引号。");
+    } else error("提交失败：" + e.message + "。可查看运行记录确认是否已启动。");
+  }
   finally { posting = false; controls(); }
 }
 async function chooseSession(continuing) {
   if (posting) return;
   posting = true; controls(); error();
   try {
+    if (continuing && formDirty && ($("task").value || checkRows.length || $("input-files").value)
+        && !window.confirm("继续会话将新建任务，清空当前目标、材料和任务验收条件。继续吗？")) return;
     const session = continuing ? await api("/api/sessions/" + snapshot.metadata.session_id) :
       await api("/api/sessions", {workspace: $("workspace").value});
     currentSession = session;
     setWorkspace(session.project);
     text("session-state", "会话 " + session.session_id + " · 过期时间 " + dateText(session.expires_at));
-    if (continuing) { $("task").value = ""; text("task-count", "0 字"); $("task").focus(); }
+    if (continuing) {
+      $("task").value = ""; text("task-count", "0 字");
+      $("input-files").value = ""; countInputs();
+      $("check-list").replaceChildren(); checkRows = []; countChecks();
+      $("task").focus();
+    }
     formDirty = true; pendingRunRequest = null;
   } catch (e) {
     currentSession = null;
@@ -701,10 +883,9 @@ $("logs").addEventListener("keydown", (event) => {
 $("logs").addEventListener("scroll", () => {
   if ($("logs").scrollHeight - $("logs").clientHeight - $("logs").scrollTop > 30) $("follow-logs").checked = false;
 });
-for (const name of ["answer", "files", "trace", "tools", "context"]) {
+for (const name of tabs) {
   $("tab-" + name).addEventListener("click", () => setTab(name));
   $("tab-" + name).addEventListener("keydown", (event) => {
-    const tabs = ["answer", "files", "trace", "tools", "context"];
     let target = null;
     if (event.key === "ArrowRight") target = tabs[(tabs.indexOf(name) + 1) % tabs.length];
     if (event.key === "ArrowLeft") target = tabs[(tabs.indexOf(name) + tabs.length - 1) % tabs.length];
@@ -717,16 +898,20 @@ $("copy-answer").addEventListener("click", async () => {
   if (!snapshot?.result?.answer) return;
   try { await navigator.clipboard.writeText(snapshot.result.answer); text("copy-answer", "已复制"); }
   catch { text("copy-answer", "复制失败"); }
-  setTimeout(() => text("copy-answer", "▢ 复制"), 1600);
+  setTimeout(() => text("copy-answer", "复制回答"), 1600);
 });
 async function boot() {
   try {
     const session = await api("/api/session"); token = session.token;
+    serviceChecks = session.check_ids;
+    countChecks();
+    if (serviceChecks.length) text("check-policy", "固定检查 · " + serviceChecks.join("、") + "。可在下方追加条件。");
+    text("service-model", session.model);
     setWorkspace(session.default_workspace);
     text("network-notice", session.network_available ? "联网已启用：搜索词和待读网址会发送给 Tavily，模型可在预算内自动调用。" :
       session.network_enabled ? "联网不可用：尚未配置 Tavily 密钥。" : "联网默认关闭；启用后搜索词和待读网址会发送给 Tavily。");
     const run = location.hash.slice(1) || localStorage.getItem("harness.run") || "";
-    await loadHistory();
+    await loadHistory(); nextHistory = Date.now() + 3000;
     select(validRunId(run) ? run : (runs.find((r) => activeStatuses.has(r.status))?.run_id || ""));
     if (session.process_control_blocked) error("遗留容器清理未确认，新任务已阻止；请核查运行记录中的 sandbox.json。");
     setInterval(() => void poll(), 700);

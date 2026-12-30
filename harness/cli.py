@@ -18,6 +18,7 @@ from . import diagnostics
 from .config import load_config
 from .models import OpenAICompatibleModel
 from .runner import Runner
+from .reports import compare_runs
 from .store import RUN_ID
 from .processes import process_alive
 from .ownership import RunRootError
@@ -66,6 +67,10 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("run_id")
     inspect.add_argument("--runs-dir", type=Path, default=Path("runs"))
     inspect.add_argument("--events", action="store_true")
+    compare = commands.add_parser("compare", help="Compare two finished model runs without replay")
+    compare.add_argument("baseline")
+    compare.add_argument("current")
+    compare.add_argument("--runs-dir", type=Path, default=Path("runs"))
     web = commands.add_parser("serve", help="Start loopback-only Web task UI")
     web.add_argument("--config", type=Path)
     web.add_argument("--env-file", type=Path)
@@ -84,6 +89,9 @@ def main(argv: list[str] | None = None) -> int:
             if not 1 <= args.port <= 65535:
                 raise ValueError("port must be between 1 and 65535")
             asyncio.run(serve(load_config(args.config, args.env_file), args.port))
+            return 0
+        if args.command == "compare":
+            print_json(compare_runs(args.runs_dir.resolve(), args.baseline, args.current))
             return 0
         if args.command == "inspect":
             # inspect 只读取历史记录，不恢复任务、不重放命令，也不复用旧审批。

@@ -1,0 +1,210 @@
+{
+  "source": "Web / real model / isolated empty workspace",
+  "model": "qwen3.8-flash",
+  "task": "先记录计划。用加法工具算出 47 和 58 两批订单的总件数，再用乘法工具将结果乘以单价 3。把件数 quantity、单价 unit_price 和总金额 total 以数字写入 order.json，最后简要报告结果。",
+  "limits": {
+    "max_turns": 6,
+    "max_model_calls": 6,
+    "max_retries": 0,
+    "max_completion_tokens": 2048,
+    "network_enabled": false
+  },
+  "task_checks": [
+    {
+      "id": "task-1",
+      "type": "json_value",
+      "path": "order.json",
+      "text": "315",
+      "pointer": "/total"
+    }
+  ],
+  "status": "completed",
+  "verified": true,
+  "reason": "configured_checks_passed",
+  "elapsed_seconds": 24.672,
+  "turns": 5,
+  "model_calls": 5,
+  "tool_calls": 8,
+  "summary_calls": 0,
+  "usage": {
+    "prompt_tokens": 15781,
+    "completion_tokens": 1775,
+    "total_tokens": 17556
+  },
+  "usage_coverage": {
+    "prompt_tokens": 5,
+    "completion_tokens": 5,
+    "total_tokens": 5
+  },
+  "model_requests": [
+    {
+      "model_call": 1,
+      "turn": 1,
+      "attempt": 1,
+      "purpose": "model",
+      "input_tokens_estimate": 2257,
+      "usage": {
+        "prompt_tokens": 2372,
+        "completion_tokens": 689,
+        "total_tokens": 3061
+      },
+      "status": "received",
+      "finish_reason": "tool_calls",
+      "elapsed_ms": 8125
+    },
+    {
+      "model_call": 2,
+      "turn": 2,
+      "attempt": 1,
+      "purpose": "model",
+      "input_tokens_estimate": 2909,
+      "usage": {
+        "prompt_tokens": 2928,
+        "completion_tokens": 142,
+        "total_tokens": 3070
+      },
+      "status": "received",
+      "finish_reason": "tool_calls",
+      "elapsed_ms": 2079
+    },
+    {
+      "model_call": 3,
+      "turn": 3,
+      "attempt": 1,
+      "purpose": "model",
+      "input_tokens_estimate": 3143,
+      "usage": {
+        "prompt_tokens": 3066,
+        "completion_tokens": 292,
+        "total_tokens": 3358
+      },
+      "status": "received",
+      "finish_reason": "tool_calls",
+      "elapsed_ms": 2843
+    },
+    {
+      "model_call": 4,
+      "turn": 4,
+      "attempt": 1,
+      "purpose": "model",
+      "input_tokens_estimate": 3618,
+      "usage": {
+        "prompt_tokens": 3478,
+        "completion_tokens": 306,
+        "total_tokens": 3784
+      },
+      "status": "received",
+      "finish_reason": "tool_calls",
+      "elapsed_ms": 3625
+    },
+    {
+      "model_call": 5,
+      "turn": 5,
+      "attempt": 1,
+      "purpose": "model",
+      "input_tokens_estimate": 4157,
+      "usage": {
+        "prompt_tokens": 3937,
+        "completion_tokens": 346,
+        "total_tokens": 4283
+      },
+      "status": "received",
+      "finish_reason": "stop",
+      "elapsed_ms": 4031
+    }
+  ],
+  "verification_history": [
+    {
+      "attempt": 1,
+      "turn": 5,
+      "passed": true,
+      "elapsed_ms": 172,
+      "checks": [
+        {
+          "id": "task-1",
+          "type": "json_value",
+          "passed": true,
+          "status": "finished",
+          "path": "order.json",
+          "sha256": "28927aeb3b098ef0471ad3bb131577e6b9aa4891b521509ea1f8b469bc32e490",
+          "bytes": 57,
+          "pointer": "/total"
+        }
+      ]
+    }
+  ],
+  "unfinished_steps": [
+    {
+      "id": "4",
+      "goal": "简要报告计算结果",
+      "status": "in_progress",
+      "completion_condition": "向用户输出件数、单价、总金额"
+    }
+  ],
+  "operations": [
+    {
+      "name": "update_plan",
+      "purpose": "task",
+      "turn": 1,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 110
+    },
+    {
+      "name": "add_integers",
+      "purpose": "task",
+      "turn": 1,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 0
+    },
+    {
+      "name": "multiply_integers",
+      "purpose": "task",
+      "turn": 2,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 0
+    },
+    {
+      "name": "list_files",
+      "purpose": "task",
+      "turn": 2,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 0
+    },
+    {
+      "name": "write_file",
+      "purpose": "task",
+      "turn": 3,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 78
+    },
+    {
+      "name": "update_plan",
+      "purpose": "task",
+      "turn": 3,
+      "ok": false,
+      "error": "invalid_state_arguments",
+      "elapsed_ms": 0
+    },
+    {
+      "name": "read_file",
+      "purpose": "task",
+      "turn": 4,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 0
+    },
+    {
+      "name": "update_plan",
+      "purpose": "task",
+      "turn": 4,
+      "ok": true,
+      "error": null,
+      "elapsed_ms": 94
+    }
+  ]
+}
