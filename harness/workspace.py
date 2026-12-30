@@ -82,37 +82,50 @@ def input_names(source, names):
 
 
 class Workspace:
-    def __init__(self, source, names, store):
+    def __init__(self, source, names, store, *, verification_scripts=()):
         self.store = store
         self.source = source
         self.root = store.directory / "workspace"
         self.root.mkdir()
         self.baseline = {}
+        self.verifiers = {}
         self.final_files = {}
         self.rules = None
         total = 0
-        for name in input_names(source, names):
+        names = input_names(source, names)
+        if not set(verification_scripts).issubset(names):
+            raise FileError("verification_script_missing")
+        for name in names:
             path = ordinary(source, name)
             with path.open("rb") as stream:
                 raw = stream.read(INPUT_BYTES - total + 1)
             total += len(raw)
             if total > INPUT_BYTES:
                 raise FileError("input_byte_limit")
-            destination = self.root / name
+            # 验收脚本只写到工作副本之外，普通文件工具和任务容器均不可见。
+            private = name in verification_scripts
+            if private and len(raw) > 1024 * 1024:
+                raise FileError("verification_script_too_large")
+            destination = (store.directory / "verifiers" if private else self.root) / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(raw)
-            self.baseline[name] = {"sha256": digest(raw), "bytes": len(raw)}
+            index = self.verifiers if private else self.baseline
+            index[name] = {"sha256": digest(raw), "bytes": len(raw)}
             if name == "AGENTS.md":
                 self.rules = store.directory / "rules.frozen"
                 self.rules.write_bytes(raw)
         self.manifest = {"source": str(source), "workspace": str(self.root),
-                         "inputs": self.baseline, "changes": [], "complete": False,
+                         "inputs": self.baseline | self.verifiers,
+                         "changes": [], "complete": False,
                          "errors": ["run_not_finished"]}
+        if self.verifiers:
+            self.manifest["verification_scripts"] = list(self.verifiers)
         self.store.write_json("workspace_manifest.json", self.manifest)
         self.store.emit("workspace_prepared", **self.manifest)
 
     def collect(self, stopped=True):
         seen, changes, errors = {}, [], []
+        reserved = {os.path.normcase(name) for name in self.verifiers}
         started, total, count = time.monotonic(), 0, 0
         if not stopped:
             errors.append("process_termination_unconfirmed")
@@ -129,6 +142,8 @@ class Workspace:
                             if count > SCAN_FILES or time.monotonic() - started > SCAN_SECONDS:
                                 raise FileError("scan_limit")
                             name = Path(entry.path).relative_to(self.root).as_posix()
+                            if os.path.normcase(name) in reserved:
+                                raise FileError("verification_script_shadowed")
                             path = ordinary(self.root, name)
                             if path.is_dir():
                                 pending.append((path, depth + 1))

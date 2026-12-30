@@ -32,6 +32,7 @@
           </details>
           <details class="task-option" id="check-options"><summary>验收条件 <span id="check-count">0</span></summary>
             <p id="check-policy" class="muted">按最终工作副本检查。没有验收条件时，回答标记为未验证。</p>
+            <p class="muted">模型能看到检查类型、路径和 JSON 指针。预期值仅用于本地验收和报告，请在任务中写明交付要求。</p>
             <div id="check-list"></div><button id="add-check" class="outline compact full" type="button">＋ 添加文件检查</button>
           </details>
           <details class="task-option"><summary>运行说明</summary><p class="muted">模型和预算由服务配置。任务在独立副本内执行，根 AGENTS.md 自动纳入。关页不取消任务。审批演练不调用模型或执行命令。</p><p id="network-notice" class="muted"></p></details>
@@ -94,8 +95,8 @@
             <div id="attention" hidden></div>
             <article id="answer" class="answer-content"></article>
             <section id="examples" hidden aria-label="示例任务">
-              <button type="button" id="example-json"><span>01</span><strong>生成订单汇总</strong><small>计算订单金额，交付 JSON 文件并验收字段值</small></button>
-              <button type="button" id="example-text"><span>02</span><strong>编写交接清单</strong><small>生成 Markdown 文档，检查指定章节是否齐全</small></button>
+              <button type="button" id="example-json"><span>01</span><strong>生成订单汇总</strong><small>生成 JSON 文件，核对件数、单价和总金额</small></button>
+              <button type="button" id="example-text"><span>02</span><strong>编写交接清单</strong><small>生成 Markdown 文档，检查标题与两项交接内容</small></button>
               <p class="muted">选择示例只填入目标与验收条件。确认工作目录后，新建会话并开始运行。</p>
             </section>
             <div class="verification-note" id="verification-note" hidden><p id="verification"></p><button type="button" id="open-review" class="text-button">查看分析 ↗</button></div>

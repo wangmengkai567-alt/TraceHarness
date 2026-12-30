@@ -4,7 +4,7 @@ import json
 import math
 import shlex
 from .arithmetic import ArithmeticTools
-from .command_policy import classify
+from .command_policy import classify, verification_command
 from .contracts import ToolResult
 from .files import FileTools, digest, FileError
 from .sandbox import SandboxError, IMAGE
@@ -53,7 +53,7 @@ class ShellTools:
             versions[word] = digest(path.read_bytes())
         return versions
 
-    async def execute(self, call):
+    async def execute(self, call, *, verification=False):
         if call.name != 'run_command':
             return await self.core.execute(call)
         try:
@@ -74,15 +74,26 @@ class ShellTools:
         self.emit('command_policy', call_id=call.id, command=command, **policy)
         if policy['decision'] == 'deny':
             return ToolResult(False, error='command_policy_denied', data=policy)
+        # 只有执行器发起的验收才可挂载冻结脚本。模型提供的命令文本和 ID 均不能授权。
+        script = None
+        argv = policy.get('argv', ['/bin/sh', '-c', command])
         try:
+            if verification:
+                script, argv = verification_command(command)
             image = await self.sandbox.preflight()
-            versions = self.script_versions(command) if policy['decision'] == 'require_approval' else {}
+            if script:
+                self.sandbox.verifier_path(script)
+                versions = {script: self.sandbox.verifiers[script]['sha256']}
+            elif verification or policy['decision'] == 'allow':
+                versions = {}
+            else:
+                versions = self.script_versions(command)
         except (ValueError, OSError, FileError):
             return ToolResult(False, error='script_version_unavailable')
         except SandboxError as error:
             return ToolResult(False, error=str(error))
         spec = {'call_id': call.id, 'command': command, 'shell': '/bin/sh', 'image': IMAGE, 'image_id': image,
-                'argv': policy.get('argv', ['/bin/sh', '-c', command]),
+                'argv': argv, 'verification_script': script,
                 'workspace': self.workspace, 'container_workspace': '/workspace', 'timeout_seconds': timeout,
                 'policy': policy, 'script_versions': versions,
                 'limits': {'cpus': 1, 'memory_mib': 512, 'pids': 64, 'tmp_mib': 64,
@@ -95,7 +106,7 @@ class ShellTools:
             if decision != 'approve':
                 return ToolResult(False, error='approval_' + decision)
             try:
-                if self.script_versions(command) != versions:
+                if not verification and self.script_versions(command) != versions:
                     return ToolResult(False, error='approval_script_changed')
             except (ValueError, OSError, FileError):
                 return ToolResult(False, error='approval_script_changed')
@@ -108,6 +119,8 @@ class ShellTools:
         try:
             data = await self.sandbox.execute(spec, self.config.max_output_chars // 2)
         except SandboxError as error:
+            if str(error).startswith('verification_script_'):
+                return ToolResult(False, error=str(error))
             return ToolResult(False, error='docker_execution_uncertain', data={'cause': str(error)})
         except OSError:
             return ToolResult(False, error='docker_start_or_control_error')

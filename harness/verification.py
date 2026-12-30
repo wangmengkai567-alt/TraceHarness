@@ -12,6 +12,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
+from .command_policy import verification_command
 from .contracts import ToolCall
 from .files import FileError
 from .workspace import relative_name
@@ -96,6 +97,7 @@ def validate_checks(checks, shell_timeout):
             cmd, timeout = check["command"], check["timeout_seconds"]
             if not isinstance(cmd, str) or not cmd.strip() or len(cmd) > 8000 or "\0" in cmd:
                 raise ValueError("invalid check command")
+            verification_command(cmd)
             if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= shell_timeout:
                 raise ValueError("check timeout must be positive and within shell_timeout_seconds")
         else:
@@ -113,12 +115,40 @@ def combine_checks(config, extra):
     return combined
 
 
+def verification_scripts(checks):
+    scripts = set()
+    for spec in checks:
+        if spec["type"] == "shell":
+            script, _ = verification_command(spec["command"])
+            if script:
+                scripts.add(script)
+    return scripts
+
+
+def model_target(spec):
+    # 明确列出允许进入模型上下文的字段。ID、预期值、命令及输出均只供本地复核。
+    return {key: spec[key] for key in ("type", "path", "pointer") if key in spec}
+
+
+def repair_notice(evidence):
+    failures = []
+    for item in evidence:
+        if item["passed"]:
+            continue
+        target = model_target(item)
+        target["error"] = item["result"]["error"] if item["type"] == "shell" else item["error"]
+        failures.append(target)
+    return {"role": "user", "content": "Executor verification failed. Recheck the task and inputs, "
+            "correct the work and plan if possible, then give a new final answer. Failed checks: "
+            + json.dumps(failures, ensure_ascii=False)}
+
+
 async def verify(checks, files, dispatch, check_budget, store, evidence):
     # 逐项执行并就地填充 evidence；先记 running，便于中断时仍能识别未完成的检查。
     # 命令可能改写产物，所有文件条件必须读取最后一条命令结束后的版本。
     for spec in sorted(checks, key=lambda entry: entry["type"] != "shell"):
         check_budget()
-        item = {"id": spec["id"], "type": spec["type"], "passed": False, "status": "running"}
+        item = {"id": spec["id"], **model_target(spec), "passed": False, "status": "running"}
         evidence.append(item)
         store.emit("check_started", check=spec)
         if spec["type"] == "shell":
@@ -131,9 +161,8 @@ async def verify(checks, files, dispatch, check_budget, store, evidence):
             try:
                 # 文件包含检查直接读取当前文件，并记录哈希和字节数，不依赖模型自述。
                 observed = files.read(spec["path"])
-                item.update(path=spec["path"], sha256=observed["sha256"], bytes=observed["bytes"])
+                item.update(sha256=observed["sha256"], bytes=observed["bytes"])
                 if spec["type"] == "json_value":
-                    item["pointer"] = spec["pointer"]
                     failure = _match_json(observed["content"], spec)
                 else:
                     failure = None if spec["text"] in observed["content"] else "required_text_missing"
@@ -141,9 +170,9 @@ async def verify(checks, files, dispatch, check_budget, store, evidence):
                 if failure:
                     item["error"] = failure
             except FileError as error:
-                item.update(path=spec["path"], error=str(error))
+                item["error"] = str(error)
             except (OSError, ValueError, RuntimeError):
-                item.update(path=spec["path"], error="check_file_access_error")
+                item["error"] = "check_file_access_error"
         check_budget()
         item["status"] = "finished"
         # 没有通过的检查也记录 finished；执行结束和检查通过是两个不同字段。

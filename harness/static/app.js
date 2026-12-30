@@ -268,14 +268,17 @@ function taskChecks() {
 }
 function setExample(kind) {
   const order = kind === "json";
-  const checks = order ? [{type: "json_value", path: "order.json", pointer: "/total", text: "315"}] :
-    ["## 已完成", "## 待跟进"].map(text => ({path: "handoff.md", text}));
+  const checks = order
+    ? [["/quantity", "105"], ["/unit_price", "3"], ["/total", "315"]].map(
+        ([pointer, text]) => ({type: "json_value", path: "order.json", pointer, text}))
+    : ["## 已完成", "## 待跟进", "已完成订单导入", "待跟进异常订单复核"].map(
+        text => ({path: "handoff.md", text}));
   if (serviceChecks.length + checks.length > 20) return error("服务配置已占用检查名额，无法载入完整示例。");
   if (($("task").value || checkRows.length || $("input-files").value) && !window.confirm("用示例替换当前目标、文件列表和任务验收条件？")) return;
   formDirty = true;
   $("task").value = order
     ? "先记录计划。用加法工具算出 47 和 58 两批订单的总件数，再用乘法工具将结果乘以单价 3。把件数 quantity、单价 unit_price 和总金额 total 以数字写入 order.json，最后简要报告结果。"
-    : "在 handoff.md 中编写项目交接清单，使用二级标题「已完成」和「待跟进」。已完成订单导入，待跟进异常订单复核。最后概括文件内容。";
+    : "在 handoff.md 中编写项目交接清单，使用二级标题「已完成」和「待跟进」。在对应章节分别原样写入「已完成订单导入」和「待跟进异常订单复核」。最后概括文件内容。";
   $("input-files").value = ""; countInputs();
   text("task-count", $("task").value.length + " 字");
   $("check-list").replaceChildren(); checkRows = [];
@@ -811,6 +814,8 @@ async function submit(mode) {
     if (e.message === "invalid_task_checks") {
       $("check-options").open = true;
       error("请检查文件相对路径、JSON 指针和标量。字符串值需要英文双引号。");
+    } else if (e.message === "verification_script_missing") {
+      error("请在输入材料中逐行填写固定验收脚本的相对路径，文件名需与服务配置一致。");
     } else error("提交失败：" + e.message + "。可查看运行记录确认是否已启动。");
   }
   finally { posting = false; controls(); }
@@ -912,7 +917,11 @@ async function boot() {
     const session = await api("/api/session"); token = session.token;
     serviceChecks = session.check_ids;
     countChecks();
-    if (serviceChecks.length) text("check-policy", "固定检查 · " + serviceChecks.join("、") + "。可在下方追加条件。");
+    if (serviceChecks.length) {
+      const scripts = session.verification_scripts;
+      text("check-policy", "固定检查 · " + serviceChecks.join("、") + "。可在下方追加条件。"
+        + (scripts.length ? "请在输入材料中列出验收脚本 " + scripts.join("、") + "。脚本仅供执行器使用。" : ""));
+    }
     text("service-model", session.model);
     setWorkspace(session.default_workspace);
     text("network-notice", session.network_available ? "联网已启用：搜索词和待读网址会发送给 Tavily，模型可在预算内自动调用。" :

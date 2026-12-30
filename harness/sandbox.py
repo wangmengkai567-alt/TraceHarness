@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 
 from .processes import run_process, TerminationUnconfirmed
+from .files import FileError, digest
+from .workspace import ordinary
 from .store import utc_now
 from .ownership import RunRootLock, locked_run_root
 
@@ -22,11 +24,26 @@ class SandboxError(Exception):
 
 
 class Sandbox:
-    def __init__(self, store, workspace, rules=None):
+    def __init__(self, store, workspace, rules=None, *, verifiers=None):
         self.store, self.workspace, self.rules = store, Path(workspace), rules
         self.records = []
         self.image = None
         self.blocked = False
+        self.verifiers = verifiers or {}
+
+    def verifier_path(self, name):
+        expected = self.verifiers.get(name)
+        if expected is None:
+            raise SandboxError("verification_script_missing")
+        try:
+            path = ordinary(self.store.directory, "verifiers/" + name)
+            with path.open("rb") as stream:
+                raw = stream.read(expected["bytes"] + 1)
+        except (FileError, OSError):
+            raise SandboxError("verification_script_unavailable") from None
+        if len(raw) != expected["bytes"] or digest(raw) != expected["sha256"]:
+            raise SandboxError("verification_script_changed")
+        return path
 
     async def call(self, *args, timeout=30, limit=262144, execution=False, audit=None):
         emit = self.store.emit if audit is None else audit
@@ -120,6 +137,8 @@ class Sandbox:
     async def execute(self, spec, output_limit):
         if self.blocked:
             raise TerminationUnconfirmed()
+        script = spec.get("verification_script")
+        verifier = self.verifier_path(script) if script else None
         number = len(self.records) + 1
         name = f"harness-{self.store.run_id}-{os.getpid()}-{number}"
         # RunStore lives under a specific records root: the full directory distinguishes roots.
@@ -133,8 +152,13 @@ class Sandbox:
                 "--cpus=1", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777", "--workdir=/workspace",
                 "--mount", f"type=bind,source={self.workspace},target=/workspace"]
+        readonly = {}
         if self.rules:
-            args += ["--mount", f"type=bind,source={self.rules},target=/workspace/AGENTS.md,readonly"]
+            readonly["/workspace/AGENTS.md"] = self.rules
+        if verifier:
+            readonly["/harness-check"] = verifier
+        for target, source in readonly.items():
+            args += ["--mount", f"type=bind,source={source},target={target},readonly"]
         for key, value in labels.items():
             args += ["--label", key + "=" + value]
         args += [spec["image_id"], *spec["argv"]]
@@ -157,10 +181,12 @@ class Sandbox:
                     or host["Memory"] != 512 * 1024 * 1024 or host["MemorySwap"] != 512 * 1024 * 1024
                     or host["NanoCpus"] != 1000000000 or host["PidsLimit"] != 64
                     or "ALL" not in host["CapDrop"] or "no-new-privileges" not in host["SecurityOpt"]
-                    or len(mounts) != (2 if self.rules else 1)
+                    or len(mounts) != 1 + len(readonly)
                     or not any(m["Destination"] == "/workspace" and m["RW"] for m in mounts)
-                    or (self.rules and not any(m["Destination"] == "/workspace/AGENTS.md" and not m["RW"] for m in mounts))):
+                    or {m["Destination"] for m in mounts if m["Type"] == "bind" and not m["RW"]} != set(readonly)):
                 raise SandboxError("container_restrictions_mismatch")
+            if script:
+                self.verifier_path(script)
             self.save(record, "running")
             data = await self.call("start", "--attach", identifier, timeout=spec["timeout_seconds"], limit=output_limit, execution=True)
             inspected = await self.lookup(record)

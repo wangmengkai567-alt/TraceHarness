@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse, Response
 
 from .config import Config
 from .models import OpenAICompatibleModel
-from .verification import combine_checks
+from .verification import combine_checks, verification_scripts
 from .runner import Runner
 from .store import RUN_ID_PATTERN, RunStore, utc_now
 from .reports import compare_runs, read_json, recent_runs, run_folder
@@ -199,6 +199,8 @@ class RunManager:
             names = input_names(path, submitted)
         except (FileError, OSError):
             raise APIError(400, "invalid_input_files") from None
+        if mode == "model" and not verification_scripts(combined).issubset(names):
+            raise APIError(400, "verification_script_missing")
         # 先构建真实模型再创建记录；配置缺失直接报错，不静默切换到模拟模型。
         try:
             model = self.model_factory() if mode == "model" else None
@@ -634,6 +636,7 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
         return {"token": token, "default_workspace": str(Path.cwd()),
                 "process_control_blocked": manager.process_control_blocked,
                 "model": manager.config.model, "check_ids": [item["id"] for item in manager.config.checks],
+                "verification_scripts": sorted(verification_scripts(manager.config.checks)),
                 "network_enabled": manager.config.network_enabled,
                 "network_available": manager.config.network_enabled and bool(os.environ.get("TAVILY_API_KEY"))}
 

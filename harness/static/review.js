@@ -3,6 +3,8 @@
 const checkReasons = {
   shell_timeout: "命令超时，已停止重试", shell_oom_killed: "容器内存耗尽，已停止重试",
   approval_reject: "审批被拒绝", side_effect_uncertain_no_replay: "上次执行结果未知，已阻止重放",
+  verification_script_changed: "冻结的验收脚本已变化，已阻止执行",
+  verification_script_missing: "缺少验收脚本", verification_script_unavailable: "无法读取冻结的验收脚本",
   docker_execution_uncertain: "容器执行结果未知，已停止重试",
   not_a_regular_file: "未找到普通文件", required_text_missing: "缺少指定文本",
   json_pointer_missing: "找不到字段", invalid_json_document: "JSON 格式无效或有重复键",

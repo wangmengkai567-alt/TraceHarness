@@ -26,10 +26,12 @@ def digest(raw: bytes) -> str:
 
 class FileTools:
     # root 是本次运行选定的工作目录；所有工具路径必须是它内部的相对路径。
-    def __init__(self, workspace: Path, max_bytes: int = 65536, max_entries: int = 200):
+    def __init__(self, workspace: Path, max_bytes: int = 65536, max_entries: int = 200,
+                 *, reserved_paths=()):
         # 先解析真实根目录，再保存单文件字节数和目录条目数上限。
         self.root = workspace.resolve(strict=True)
         self.max_bytes, self.max_entries = max_bytes, max_entries
+        self.reserved_paths = {self.root / name for name in reserved_paths}
 
     def path(self, value: str) -> Path:
         # 统一的路径入口：先检查输入形式，再检查解析链接后的真实位置。
@@ -109,6 +111,8 @@ class FileTools:
         path = self.path(value)
         if path.name.casefold() == "agents.md":
             raise FileError("rules_are_read_only")
+        if path in self.reserved_paths:
+            raise FileError("verification_script_reserved")
         # 拒绝通过符号链接、目录联接或硬链接写入，防止借别名影响其他位置的文件。
         candidate = self.root / value
         for parent in (candidate, *candidate.parents):

@@ -6,10 +6,34 @@ import shlex
 from pathlib import Path
 
 from .files import FileError
-from .workspace import ordinary
+from .workspace import ordinary, relative_name
 
 VERSION = "1"
 BINARIES = {name: "/usr/bin/" + name for name in ("pwd", "ls", "cat", "head", "wc")}
+
+
+def verification_command(command):
+    """验收只接受能确定执行入口的单条命令，绝不从工作副本动态选择脚本。"""
+    if any(c in command for c in "\r\n\0|&;<>()$`*?[]{}"):
+        raise ValueError("verification requires a single literal command")
+    words = shlex.split(command)
+    if not words:
+        raise ValueError("empty verification command")
+    program, *args = words
+    if program in {"python", "python3", "sh"}:
+        python = program != "sh"
+        if not args or args[0].startswith("-") or not args[0].endswith(".py" if python else ".sh"):
+            raise ValueError("verification requires a Python or shell script input")
+        try:
+            script = relative_name(args[0].removeprefix("./"))
+        except FileError as exc:
+            raise ValueError("invalid verification script path") from exc
+        # Python 隔离模式禁止工作目录中的同名模块覆盖标准库。
+        interpreter = ["/usr/local/bin/python", "-I", "-B"] if python else ["/bin/sh"]
+        return script, [*interpreter, "/harness-check", *args[1:]]
+    if program in {*BINARIES, "test", "echo", "true", "false", "grep", "diff", "cmp"}:
+        return None, ["/usr/bin/" + program, *args]
+    raise ValueError("unsupported verification command")
 
 
 def classify(command, root):
