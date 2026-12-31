@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +22,16 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def delete_record(root: Path, directory: Path):
+    # 保留空标记以防当日编号重用。目录必须是受管根目录下的独立运行。
+    if (not RUN_ID.fullmatch(directory.name) or directory.is_symlink() or directory.is_junction()
+            or directory.resolve(strict=True).parent != root):
+        raise ValueError("invalid_run_id")
+    if directory.name.isdigit():
+        (root / (".deleted-" + directory.name)).touch()
+    shutil.rmtree(directory)
+
+
 class RunStore:
     """每次运行只允许一个写入者；事件在后续动作开始前完成刷新。"""
 
@@ -28,7 +39,8 @@ class RunStore:
         # 目录名使用本地日期和递增序号；事件时间仍使用 UTC，两者用途不同。
         root.mkdir(parents=True, exist_ok=True)
         day = datetime.now().strftime("%Y%m%d")
-        daily_id = re.compile(day + r"([0-9]{3,})")
+        # 已删除的编号也不能再次分配，会话重试和旧链接仍引用原编号。
+        daily_id = re.compile(r"(?:\.deleted-)?" + day + r"([0-9]{3,})")
         sequence = max((int(match[1]) for entry in root.iterdir()
                         if (match := daily_id.fullmatch(entry.name))), default=0) + 1
         while True:

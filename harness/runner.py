@@ -65,20 +65,22 @@ class Runner:
 
     async def run(self, task: str, workspace: Path,
                   cancel: asyncio.Event | None = None, *, store: RunStore | None = None,
-                  input_files: list[str] | None = None, sessions=None, session_id=None,
+                  input_files: list[str] | None = None, uploads: dict[str, bytes] | None = None,
+                  sessions=None, session_id=None,
                   session_owner=None, request_id=None, request_signature=None,
                   root_lock: RunRootLock | None = None, task_checks: list[dict] | None = None) -> dict:
         # CLI/直接调用持锁到执行与清理结束；Web 借用服务生命周期内的同一把锁。
         with locked_run_root(Path(self.config.runs_dir), root_lock) as owner:
             if store is not None and store.directory.parent.resolve() != owner.root:
                 raise RunRootError("run_root_lock_mismatch")
-            return await self._run(task, workspace, cancel, store=store, input_files=input_files,
+            return await self._run(task, workspace, cancel, store=store, input_files=input_files, uploads=uploads,
                 sessions=sessions, session_id=session_id, session_owner=session_owner,
                 request_id=request_id, request_signature=request_signature, root_lock=owner, task_checks=task_checks)
 
     async def _run(self, task: str, workspace: Path,
                    cancel: asyncio.Event | None = None, *, root_lock: RunRootLock,
                    store: RunStore | None = None, input_files: list[str] | None = None,
+                   uploads: dict[str, bytes] | None = None,
                    sessions=None, session_id=None, session_owner=None,
                    request_id=None, request_signature=None, task_checks: list[dict] | None = None) -> dict:
         # 先检查任务与目录，随后建立记录、能力包装和本次运行独立的预算/状态。
@@ -204,9 +206,12 @@ class Runner:
                         memory.path.name, memory.path.name + "-journal", memory.path.name + "-wal", memory.path.name + "-shm"}:
                     raise MemoryError("memory_database_not_an_input")
             report.workspace = Workspace(workspace, [] if input_files is None else input_files, store,
-                                         verification_scripts=verification_scripts(checks))
+                                         verification_scripts=verification_scripts(checks), uploads=uploads)
             workspace = report.workspace.root
             metadata = json.loads((store.directory / "metadata.json").read_text(encoding="utf-8"))
+            if uploads:
+                metadata["uploaded_files"] = list(uploads)
+                uploads.clear()
             metadata.update(input_files=list(report.workspace.manifest["inputs"]), execution_workspace=str(workspace),
                             history_groups=group_seq)
             store.write_json("metadata.json", metadata)

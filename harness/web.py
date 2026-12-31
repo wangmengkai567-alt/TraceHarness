@@ -18,18 +18,21 @@ from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .config import Config
 from .models import OpenAICompatibleModel
 from .verification import combine_checks, verification_scripts
 from .runner import Runner
-from .store import RUN_ID_PATTERN, RunStore, utc_now
+from .store import RUN_ID_PATTERN, RunStore, delete_record, utc_now
+from .profiles import ProfileError, Profiles
 from .reports import compare_runs, read_json, recent_runs, run_folder
-from .workspace import input_names, ordinary
+from .workspace import INPUT_BYTES, INPUT_FILES, input_names, ordinary
 from .files import FileError, digest
 from .sandbox import recover
 from .processes import TerminationUnconfirmed
-from .contracts import ToolResult
+from .contracts import ModelError, ToolResult
 from .clarification import MAX_ANSWER_CHARS
 from .sessions import Sessions, SessionError
 from .memory import Memory, MemoryError
@@ -70,6 +73,53 @@ class ActiveRun:
     request_signature: str | None = None
 
 
+async def read_attachments(request: Request) -> tuple[dict, dict[str, bytes]]:
+    # 限制整个请求流（含表单头），解析后再核对所有文件的实际大小。
+    async def bounded_stream():
+        remaining = INPUT_BYTES + MAX_BODY + 1024 * 1024
+        async for chunk in request.stream():
+            remaining -= len(chunk)
+            if remaining < 0:
+                raise APIError(413, "input_byte_limit")
+            yield chunk
+
+    try:
+        async with asyncio.timeout(30):
+            parser = MultiPartParser(request.headers, bounded_stream(), max_fields=1,
+                                     max_files=INPUT_FILES, max_part_size=MAX_BODY)
+            form = await parser.parse()
+            try:
+                payload = form.get("request")
+                if not isinstance(payload, str) or len(payload.encode("utf-8")) > MAX_BODY:
+                    raise APIError(400, "invalid_attachment_form")
+                body = json.loads(payload)
+                if not isinstance(body, dict):
+                    raise APIError(400, "json_object_required")
+                uploads = {}
+                remaining = INPUT_BYTES
+                for key, item in form.multi_items():
+                    if key == "request" and isinstance(item, str):
+                        continue
+                    if key != "files" or not isinstance(item, UploadFile) or not item.filename:
+                        raise APIError(400, "invalid_attachment_form")
+                    if item.filename in uploads:
+                        raise APIError(400, "duplicate_input_file")
+                    data = await item.read(remaining + 1)
+                    remaining -= len(data)
+                    if remaining < 0:
+                        raise APIError(413, "input_byte_limit")
+                    uploads[item.filename] = data
+                if not uploads:
+                    raise APIError(400, "invalid_attachment_form")
+                return body, uploads
+            finally:
+                await form.close()
+    except TimeoutError:
+        raise APIError(408, "body_timeout") from None
+    except (MultiPartException, ValueError, RecursionError):
+        raise APIError(400, "invalid_attachment_form") from None
+
+
 class RunManager:
     """同一时刻只运行一个任务，所有状态修改都发生在服务端事件循环内。"""
 
@@ -77,10 +127,11 @@ class RunManager:
                  *, approval_timeout: float | None = None):
         # model_factory 便于测试注入模型；生产默认使用真实模型适配器。
         config.validate()
-        self.config, self.root = config, Path(config.runs_dir).resolve()
+        self.root = Path(config.runs_dir).resolve()
+        self.profiles = Profiles(config, self.root)
+        self.config = self.profiles.config(self.profiles.get(self.profiles.active))
         self.secrets = tuple(value for value in secret_values if value)
-        self.model_factory = model_factory or (lambda: OpenAICompatibleModel(
-            config, os.environ.get("HARNESS_API_KEY", "")))
+        self.model_factory = model_factory or self.create_model
         self.approval_timeout = approval_timeout if approval_timeout is not None else config.approval_timeout_seconds
         self.process_control_blocked = False
         # 一旦无法确认命令进程树退出，就阻止新任务；此内存标记只在服务重启后重置。
@@ -96,6 +147,58 @@ class RunManager:
         self.memory = Memory(config, self.secrets)
         # 第二个服务即使使用不同端口，也必须在恢复清理和创建记录前退出。
         self.root_lock = RunRootLock(self.root).acquire()
+
+    def create_model(self):
+        key = self.profiles.key(self.profiles.get(self.profiles.active))
+        if key and key not in self.secrets:
+            self.secrets += (key,)
+            self.memory = Memory(self.config, self.secrets)
+        return OpenAICompatibleModel(self.config, key)
+
+    async def configure_model(self, action, body):
+        if action == "test":
+            config, key = await asyncio.to_thread(self.profiles.draft, body)
+            try:
+                async with asyncio.timeout(min(30, config.request_timeout_seconds)):
+                    await OpenAICompatibleModel(config, key).complete(
+                        [{"role": "user", "content": "Reply with OK."}], [])
+            except TimeoutError:
+                raise APIError(408, "model_request_timeout") from None
+            except ModelError as exc:
+                raise APIError(400, exc.code) from None
+            return {"ok": True}
+        async with self.start_lock:
+            if self.active and self.active.job and not self.active.job.done():
+                raise APIError(409, "another_run_is_active")
+            try:
+                await asyncio.to_thread(self.profiles.change, action, body)
+            finally:
+                self.config = self.profiles.config(self.profiles.get(self.profiles.active))
+            return self.profiles.public()
+
+    async def delete_history(self, body):
+        ids = body.get("ids")
+        if (set(body) != {"ids"} or not isinstance(ids, list) or not 1 <= len(ids) <= 100
+                or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids)):
+            raise APIError(400, "invalid_run_selection")
+        async with self.start_lock:
+            self.root_lock.require(self.root)
+            if self.process_control_blocked or any(self.live(i) for i in ids):
+                raise APIError(409, "run_delete_blocked")
+            directories = [self.folder(i) for i in ids]
+            # 整批检查通过后才允许删除，必须保留未清理容器的归属证据。
+            try:
+                for folder in directories:
+                    meta = read_json(folder / "metadata.json")
+                    sandbox = read_json(folder / "sandbox.json", {"containers": []})
+                    if (meta.get("run_id") != folder.name or not isinstance(sandbox.get("containers"), list)
+                            or any(c.get("state") != "removed" for c in sandbox["containers"])):
+                        raise APIError(409, "run_delete_blocked")
+                for folder in directories:
+                    await asyncio.to_thread(delete_record, self.root, folder)
+            except (AttributeError, OSError, ValueError):
+                raise APIError(409, "run_delete_failed") from None
+        return {"deleted": ids}
 
     def folder(self, run_id: str) -> Path:
         # 从受校验的运行 ID 定位记录目录，拒绝符号链接及越出记录根目录的路径。
@@ -133,17 +236,17 @@ class RunManager:
         self.jobs.add(record.job)
         record.job.add_done_callback(self.jobs.discard)
 
-    async def start(self, body: dict) -> dict:
+    async def start(self, body: dict, uploads: dict[str, bytes] | None = None) -> dict:
         # Redis awaits must not let two requests bypass the single-active-run check.
         async with self.start_lock:
-            return await self.start_locked(body)
+            return await self.start_locked(body, uploads or {})
 
-    async def start_locked(self, body: dict) -> dict:
+    async def start_locked(self, body: dict, uploads: dict[str, bytes]) -> dict:
         # 校验任务、工作目录和单任务限制后，才创建运行记录并异步调度。
         self.root_lock.require(self.root)
         if self.process_control_blocked:
             raise APIError(409, "process_termination_unconfirmed_restart_required")
-        if set(body) - {"task", "workspace", "mode", "input_files", "session_id", "request_id", "checks"}:
+        if set(body) - {"task", "workspace", "mode", "input_files", "session_id", "request_id", "checks", "model_profile"}:
             raise APIError(400, "unknown_fields")
         task, workspace, mode = body.get("task"), body.get("workspace"), body.get("mode", "model")
         if not isinstance(task, str) or not task.strip() or len(task) > self.config.max_input_chars:
@@ -169,8 +272,16 @@ class RunManager:
             combined = combine_checks(self.config, extra)
         except ValueError:
             raise APIError(400, "invalid_task_checks") from None
-        signature = digest(json.dumps({"task": task, "input_files": submitted, "checks": combined},
-                                      ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        identity = {"task": task, "input_files": submitted, "checks": combined}
+        if "model_profile" in body:
+            if body["model_profile"] != self.profiles.active:
+                raise APIError(409, "model_profile_changed")
+            identity["model_profile"] = body["model_profile"]
+        if uploads:
+            if mode != "model":
+                raise APIError(400, "invalid_input_files")
+            identity["uploads"] = {name: digest(data) for name, data in uploads.items()}
+        signature = digest(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         session_id, request_id = body.get("session_id"), body.get("request_id")
         if mode == "model":
             from .sessions import SESSION_ID
@@ -188,6 +299,8 @@ class RunManager:
                 request = doc["requests"][request_id]
                 if request["signature"] != signature:
                     raise APIError(409, "request_id_conflict")
+                if not self.live(request["run_id"]):
+                    self.folder(request["run_id"])
                 return {"run_id": request["run_id"], "duplicate": True}
             if len(doc["groups"]) >= self.config.max_session_groups:
                 raise APIError(409, "session_group_limit")
@@ -196,8 +309,13 @@ class RunManager:
         if self.active and self.active.job and not self.active.job.done():
             raise APIError(409, "another_run_is_active")
         try:
-            names = input_names(path, submitted)
-        except (FileError, OSError):
+            names = input_names(path, submitted + list(uploads), uploads=uploads)
+        except FileError as exc:
+            if str(exc) in {"duplicate_input_file", "invalid_attachment_name", "input_byte_limit",
+                            "input_file_excluded", "input_file_limit", "input_files_must_be_explicit_list"}:
+                raise APIError(400, str(exc)) from None
+            raise APIError(400, "invalid_input_files") from None
+        except OSError:
             raise APIError(400, "invalid_input_files") from None
         if mode == "model" and not verification_scripts(combined).issubset(names):
             raise APIError(400, "verification_script_missing")
@@ -210,12 +328,12 @@ class RunManager:
         record = ActiveRun(store, session_id=session_id, request_id=request_id, request_signature=signature)
         self.active = record
         if mode == "model":
-            self.track(record, self.run_model(record, task, path, model, names, extra))
+            self.track(record, self.run_model(record, task, path, model, names, extra, uploads))
         else:
             self.track(record, self.run_demo(record, task, path))
         return {"run_id": store.run_id}
 
-    async def run_model(self, record: ActiveRun, task: str, workspace: Path, model, names, checks):
+    async def run_model(self, record: ActiveRun, task: str, workspace: Path, model, names, checks, uploads):
         # 把 Web 的审批等待函数、阶段状态回调和取消事件注入 Runner。
         runner = None
         try:
@@ -224,7 +342,7 @@ class RunManager:
                             ask=lambda call_id, question, duration: self.request_question(record, call_id, question, duration),
                             phase=lambda value: setattr(record, "status", value))
             result = await runner.run(
-                task, workspace, record.cancel, store=record.store, input_files=names,
+                task, workspace, record.cancel, store=record.store, input_files=names, uploads=uploads,
                 sessions=self.sessions, session_id=record.session_id, session_owner=self.owner,
                 request_id=record.request_id,
                 request_signature=record.request_signature, root_lock=self.root_lock,
@@ -486,6 +604,13 @@ class RunManager:
             if last and last["status"] == "running" and (last["owner"] != self.owner or not self.live(last["run_id"])):
                 last["status"] = "interrupted"
             return self.sessions.public(doc)
+        if method == "GET" and path == "/api/models":
+            return self.profiles.public()
+        if method == "POST" and path in {"/api/models/save", "/api/models/activate",
+                                         "/api/models/test", "/api/models/remove"}:
+            return await self.configure_model(path.rsplit("/", 1)[1], body)
+        if method == "POST" and path == "/api/history/delete":
+            return await self.delete_history(body)
         if method == "GET" and path == "/api/runs":
             rows = await asyncio.to_thread(recent_runs, self.root)
             return {"runs": [{**row, "status": row["status"] or self.transient_status(row["run_id"])}
@@ -617,10 +742,13 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
             if request.method not in {"GET", "POST"}:
                 raise APIError(405, "method_not_allowed")
             if request.method == "POST":
-                # 修改状态的请求额外要求显式同源 Origin 和 JSON 内容类型。
+                # 仅任务提交接受带附件的表单，仍须通过同源和令牌检查。
                 if source != origin:
                     raise APIError(403, "origin_required")
-                if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+                media = request.headers.get("content-type", "").split(";")[0].strip()
+                if media == "multipart/form-data" and request.url.path == "/api/runs" and not request.url.query:
+                    request.state.attachments = True
+                elif media != "application/json":
                     raise APIError(415, "json_required")
             response = await call_next(request)
         except APIError as error:
@@ -635,6 +763,8 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
         # 同源页面先获取令牌和默认工作目录，后续 API 调用通过请求头携带令牌。
         return {"token": token, "default_workspace": str(Path.cwd()),
                 "process_control_blocked": manager.process_control_blocked,
+                "input_bytes": INPUT_BYTES, "input_count": INPUT_FILES, "read_bytes": manager.config.max_file_bytes,
+                "models": manager.profiles.public(),
                 "model": manager.config.model, "check_ids": [item["id"] for item in manager.config.checks],
                 "verification_scripts": sorted(verification_scripts(manager.config.checks)),
                 "network_enabled": manager.config.network_enabled,
@@ -644,12 +774,17 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
     async def route(request: Request, path: str):
         # 静态资源仅映射固定路径，其他请求在读取有界 JSON 后交给业务路由。
         url = "/" + path
-        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/style.css"}:
+        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/horizon.svg", "/style.css"}:
             name, mime = {"/": ("index.html", "text/html"),
                           "/review.js": ("review.js", "text/javascript"),
+                          "/settings.js": ("settings.js", "text/javascript"),
+                          "/horizon.svg": ("horizon.svg", "image/svg+xml"),
                           "/app.js": ("app.js", "text/javascript"),
                           "/style.css": ("style.css", "text/css")}[url]
             return Response((STATIC / name).read_bytes(), media_type=mime)
+        if getattr(request.state, "attachments", False):
+            body, uploads = await read_attachments(request)
+            return await manager.start(body, uploads)
         body = None
         if request.method == "POST":
             chunks = bytearray()
@@ -676,6 +811,10 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
     async def api_error(request, error):
         # 将业务层抛出的安全错误转换为一致的 HTTP JSON 响应。
         return JSONResponse({"error": error.code}, status_code=error.status)
+
+    @app.exception_handler(ProfileError)
+    async def profile_error(request, error):
+        return JSONResponse({"error": str(error)}, status_code=400)
 
     @app.exception_handler(SessionError)
     async def session_error(request, error):

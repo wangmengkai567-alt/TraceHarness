@@ -5,7 +5,10 @@ let token = "", selected = "", cursor = 0, epoch = 0, loading = false, posting =
 let snapshot = null, runs = [], nextHistory = 0, activeTab = "answer";
 let lastNetworkKey = "";
 let lastRulesContent = null;
-let currentSession = null, pendingRunRequest = null;
+let currentSession = null, resumeId = null, pendingRunRequest = null;
+let defaultWorkspace = "", questionExpanded = false;
+const attachments = new Map();
+let inputLimits;
 let editingMemory = null, memoryBusy = false, memoryGeneration = 0;
 let lastReportKey = "";
 let displayedLogs = 0, observedTurn = 0, lastAnswerKey = "", lastPlanKey = "", lastHistoryKey = "", prefilledRun = "", formDirty = false;
@@ -46,6 +49,19 @@ Object.assign(reasons, {summary_model_call_reserve: "模型调用预算不足以
   summary_input_still_exceeded: "摘要后输入仍超过字符预算，任务已停止。",
   summary_input_token_limit: "摘要请求或摘要后输入超过可用 token 窗口，任务已停止。",
   input_token_limit: "模型输入与输出预留超过可用 token 窗口。", tokenizer_unavailable: "配置的 tokenizer 不可用，任务已停止。"});
+Object.assign(reasons, {
+  model_profile_changed: "使用中的模型已更改，请打开「模型配置」核对后重新发送。",
+  model_key_required: "请在「模型配置」中为当前服务设置密钥。",
+  credential_store_unavailable: "系统凭据库不可用，请检查模型配置。",
+  invalid_attachment_form: "附件接收不完整，请重新选择文件。",
+  invalid_attachment_name: "附件名称不可用，请重命名后再选择。",
+  duplicate_input_file: "附件与其他文件或文件夹重名，请移除重复项或重命名。",
+  input_file_excluded: "所选文件包含受保护的配置或内部数据，请移除后重试。",
+  input_byte_limit: "输入文件与工作规范合计超出大小限制，请减少附件。",
+  input_file_limit: "输入文件与工作规范合计超出数量限制，请减少附件。",
+  input_files_must_be_explicit_list: "文件数量超出限制，请减少附件。",
+  invalid_input_files: "请检查附件名称及工作文件夹中的文件路径。"
+});
 function text(id, value) { if ($(id).textContent !== String(value ?? "")) $(id).textContent = value ?? ""; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
 function node(tag, className, content) {
@@ -56,37 +72,114 @@ function node(tag, className, content) {
 }
 function error(message = "") { text("error", message); $("error").hidden = !message; }
 function dateText(value, timeOnly = false) {
-  if (!value || !Number.isFinite(new Date(value).getTime())) return "—";
+  if (!value || !Number.isFinite(new Date(value).getTime())) return "未记录";
   return new Intl.DateTimeFormat("zh-CN", timeOnly ? {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false} :
     {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false}).format(new Date(value));
 }
 function duration(seconds) {
-  if (!Number.isFinite(seconds)) return "—";
+  if (!Number.isFinite(seconds)) return "未记录";
   const value = Math.max(0, Math.round(seconds));
   return value < 60 ? value + " 秒" : Math.floor(value / 60) + " 分 " + value % 60 + " 秒";
 }
 function clipped(value, length = 160) { const s = String(value ?? ""); return s.length > length ? s.slice(0, length) + "…" : s; }
-async function api(path, body) {
+async function api(path, body, files) {
   const options = {headers: {"X-Harness-Token": token}, cache: "no-store"};
   if (body !== undefined) {
     options.method = "POST";
-    options.headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(body);
+    if (files?.size) {
+      options.body = new FormData();
+      options.body.append("request", JSON.stringify(body));
+      for (const file of files.values()) options.body.append("files", file);
+    } else {
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
   }
   const response = await fetch(path, options);
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || "HTTP " + response.status);
   return value;
 }
+let currentPage = "studio";
+const pages = {studio: "问答", history: "历史记录", memory: "长期记忆"};
+
+function pagePath(page, run) {
+  const query = page === "studio" ? "" : "?view=" + page;
+  return location.pathname + query + (run ? "#" + run : "");
+}
+function pageFromLocation() {
+  const view = new URLSearchParams(location.search).get("view");
+  return Object.hasOwn(pages, view) ? view : "studio";
+}
+function showPage(page) {
+  currentPage = page;
+  document.title = pages[page] + " · Harness Studio";
+  $("studio").hidden = page !== "studio";
+  $("reset-task").hidden = page === "memory";
+  $("history-page").hidden = page !== "history";
+  $("memory-page").hidden = page !== "memory";
+  for (const name of Object.keys(pages)) {
+    $("nav-" + name).setAttribute("aria-current", name === page ? "page" : "false");
+  }
+  if (page === "memory") refreshMemoryPage();
+  controls();
+  window.scrollTo(0, 0);
+  if (page === "history" && window.matchMedia("(pointer: fine)").matches) $("history-search").focus({preventScroll: true});
+}
+function navigate(page, run = selected) {
+  if (posting || (page === currentPage && run === selected)) return;
+  window.history.pushState(null, "", pagePath(page, run));
+  if (run !== selected) select(run);
+  showPage(page);
+}
+function bindNavigation() {
+  for (const name of ["home", ...Object.keys(pages)]) {
+    const link = name === "home" ? $("home") : $("nav-" + name);
+    link.addEventListener("click", event => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      navigate(name === "home" ? "studio" : name);
+    });
+  }
+  window.addEventListener("popstate", () => {
+    const run = location.hash.slice(1);
+    const page = pageFromLocation();
+    if (run !== selected) select(validRunId(run) ? run : "", page);
+    showPage(page);
+  });
+  $("return-run").addEventListener("click", () => navigate("studio", $("return-run").dataset.run));
+}
+
 function controls() {
-  const active = runs.some((run) => activeStatuses.has(run.status)) || (snapshot && activeStatuses.has(snapshot.status));
-  $("start").disabled = posting || active || !currentSession;
+  const running = activeStatuses.has(snapshot?.status) ? snapshot : runs.find(run => activeStatuses.has(run.status));
+  const active = Boolean(running);
+  $("away-notice").hidden = !running || (currentPage === "studio" && selected === running.run_id);
+  if (running) {
+    text("away-status", "任务 " + displayRunId(running.run_id) + " · " + statuses[running.status]);
+    $("return-run").dataset.run = running.run_id;
+  }
+  const waiting = selected && !snapshot;
+  $("start").disabled = Boolean(posting || active || waiting || (!currentSession && !$("task").value?.trim()));
+  $("task").disabled = posting;
+  $("model-settings").disabled = posting;
+  $("switch-model").disabled = posting;
+  $("attachments").disabled = posting;
+  $("local-files").disabled = posting;
+  $("task-form").setAttribute("aria-busy", String(posting));
+  $("task").placeholder = resumeId ? "继续追问…" : selected ? "输入一个独立的新问题…" : "问一个问题，或描述想完成的事…";
+  $("edit-question").disabled = posting || active;
+  $("edit-question").hidden = !snapshot?.metadata?.task || snapshot.metadata.mode === "approval_demo";
+  $("open-material").disabled = posting || !inputLimits;
+  $("open-check").disabled = posting;
+  $("open-settings").disabled = posting;
   $("new-session").disabled = posting || active;
+  $("continue-session").hidden = !snapshot?.metadata?.session_id;
   $("continue-session").disabled = posting || active || !snapshot?.metadata?.session_id;
   $("demo").disabled = posting || active;
   $("reset-task").disabled = posting;
   $("workspace").disabled = posting;
-  $("history").disabled = posting;
+  $("recent-runs").inert = posting;
+  $("cancel").hidden = !snapshot || !activeStatuses.has(snapshot.status);
   $("cancel").disabled = posting || !snapshot || !activeStatuses.has(snapshot.status) || snapshot.finalizing || snapshot.status === "cancelling";
   const pending = snapshot && snapshot.approval && snapshot.approval.status === "pending" && snapshot.status === "awaiting_approval";
   $("approve").disabled = posting || !pending;
@@ -95,8 +188,16 @@ function controls() {
   $("user-answer").disabled = posting || !questionPending;
   $("submit-answer").disabled = posting || !questionPending || !$("user-answer").value?.trim();
   $("copy-answer").disabled = !snapshot?.result?.answer;
-  $("memory-save").disabled = posting || memoryBusy || active;
-  $("memory-refresh").disabled = memoryBusy;
+  const global = $("memory-scope").value === "global";
+  const readable = $("workspace").value?.trim() && (!global || $("memory-global-consent").checked);
+  const writing = !$("memory-form").hidden;
+  $("memory-new").hidden = writing;
+  $("memory-scope").disabled = memoryBusy || writing;
+  $("memory-global-consent").disabled = memoryBusy || writing;
+  $("memory-refresh").disabled = memoryBusy || !readable;
+  $("memory-save").disabled = posting || memoryBusy || active || !readable;
+  $("memory-new").disabled = $("memory-save").disabled;
+  $("memory-list").disabled = writing || $("memory-save").disabled;
   $("memory-reset").disabled = memoryBusy;
 }
 
@@ -116,22 +217,57 @@ function memoryContextCurrent(context) {
 }
 function resetMemory() {
   editingMemory = null;
+  $("memory-form").hidden = true;
+  $("memory-kind").value = "preference";
   for (const id of ["memory-topic", "memory-content", "memory-source", "memory-expiry"]) $(id).value = "";
-  text("memory-editing", "新增条目"); text("memory-save", "明确保存");
+  text("memory-editing", "新增记忆");
+  text("memory-save", "保存记忆");
+  controls();
+}
+function openMemoryEditor() {
+  $("memory-form").hidden = false;
+  controls();
+  $("memory-topic").focus();
+}
+function refreshMemoryPage() {
+  const scope = memoryScope();
+  const global = scope.scope === "global";
+  $("consent-row").hidden = !global;
+  $("memory-kind").disabled = global;
+  const isDefault = /^[a-z]:\\/i.test(defaultWorkspace)
+    ? scope.workspace.replaceAll("/", "\\").toLowerCase() === defaultWorkspace.toLowerCase()
+    : scope.workspace === defaultWorkspace;
+  text("local-scope", isDefault ? "默认问答" : "当前文件夹");
+  text("scope-description", global ? "在所有文件夹中提问时都可匹配这些偏好" :
+    isDefault ? "使用默认文件夹的对话可共享相关记忆" : "只有使用这个文件夹的对话可共享相关记忆");
+  text("scope-path", global ? "" : scope.workspace || "请先在对话选项中选择文件夹");
+  if (global && !scope.global_authorized) {
+    text("memory-status", "勾选上方授权后可查看和管理通用偏好。");
+    return;
+  }
+  if (!scope.workspace.trim()) {
+    text("memory-status", "需要有效的工作目录。");
+    return;
+  }
+  if (!memoryBusy) void memoryOperation(loadMemories);
 }
 function invalidateMemoryScope() {
   memoryGeneration++;
-  resetMemory(); $("memory-list").replaceChildren();
-  text("memory-status", "范围已变化，请重新查看条目。");
+  resetMemory();
+  $("memory-list").replaceChildren();
+  $("memory-operation-status").hidden = true;
+  if (currentPage === "memory") refreshMemoryPage();
 }
 function setWorkspace(value) {
   if ($("workspace").value === value) return;
   $("workspace").value = value;
+  $("memory-global-consent").checked = false;
   invalidateMemoryScope();
 }
 async function loadMemories(context) {
   if (!memoryContextCurrent(context)) return;
   const {scope} = context;
+  text("memory-status", "正在读取记忆…");
   let value;
   try {
     value = await api("/api/memory/list", scope);
@@ -143,11 +279,16 @@ async function loadMemories(context) {
   const list = $("memory-list"); list.replaceChildren();
   for (const entry of value.entries) {
     const item = node("article", "saved-memory-entry");
-    item.append(node("strong", "", entry.topic), node("p", "", entry.content),
-      node("p", "muted", entry.kind + " · v" + entry.version + " · " + entry.scope),
-      node("p", "muted", "来源：" + entry.source + " · 更新：" + dateText(entry.updated_at)),
-      node("p", "muted", "条目：" + entry.id + (entry.valid_until ? " · 失效：" + dateText(entry.valid_until) : "")));
-    const edit = node("button", "outline compact", "修改此条目"); edit.type = "button";
+    const info = node("div", "entry-info");
+    const kind = entry.kind === "fact" ? "背景信息" : "偏好";
+    info.append(node("strong", "", entry.topic), node("span", "entry-kind", kind));
+    const meta = node("details", "entry-details");
+    meta.append(node("summary", "", "来源与版本"),
+      node("p", "", "来源：" + entry.source),
+      node("p", "", "版本 " + entry.version + " · " + entry.id));
+    const updated = "更新于 " + dateText(entry.updated_at);
+    const expiry = entry.valid_until ? " · 失效于 " + dateText(entry.valid_until) : "";
+    const edit = node("button", "outline compact", "编辑"); edit.type = "button";
     edit.addEventListener("click", () => {
       if (memoryBusy || !memoryContextCurrent(context)) return;
       editingMemory = {id: entry.id, version: entry.version, context};
@@ -157,22 +298,35 @@ async function loadMemories(context) {
         const date = new Date(entry.valid_until);
         $("memory-expiry").value = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
       } else $("memory-expiry").value = "";
-      text("memory-editing", "正在修改 " + entry.id + " · v" + entry.version);
-      text("memory-save", "明确更新此条目");
+      text("memory-editing", "编辑记忆");
+      text("memory-save", "保存修改");
+      openMemoryEditor();
     });
-    const remove = node("button", "outline compact", "删除此条目"); remove.type = "button";
+    const remove = node("button", "danger compact", "删除"); remove.type = "button";
     remove.addEventListener("click", () => {
       if (!memoryContextCurrent(context)) return;
+      if (!window.confirm("确认删除记忆「" + entry.topic + "」？")) return;
       void memoryOperation(() => mutateMemory("delete", context, {id: entry.id, version: entry.version}));
     });
-    const actions = node("div", "actions"); actions.append(edit, remove); item.append(actions); list.append(item);
+    const actions = node("div", "actions");
+    actions.append(edit, remove);
+    const heading = node("div", "section-heading");
+    heading.append(info, actions);
+    item.append(heading, node("p", "entry-content", entry.content), node("p", "muted", updated + expiry), meta);
+    list.append(item);
   }
-  text("memory-status", value.entries.length + " 条 · " + (scope.scope === "global" ? "全局偏好" : scope.workspace));
+  text("memory-status", value.entries.length ? "已保存 " + value.entries.length + " 条记忆" : "");
+  if (!value.entries.length) {
+    const empty = node("div", "memory-empty");
+    empty.append(node("h2", "", scope.scope === "global" ? "还没有通用偏好" : "这里还没有记忆"),
+      node("p", "muted", scope.scope === "global" ? "例如，记下“对比多个选项时，优先用表格”。" : "例如，记下“解释技术概念时，请给一个生活中的例子”。"));
+    list.append(empty);
+  }
 }
 async function mutateMemory(action, context, fields) {
   if (!memoryContextCurrent(context)) return;
   const {scope} = context;
-  const label = scope.scope === "global" ? "全局偏好" : "项目 " + scope.workspace;
+  const label = scope.scope === "global" ? "通用偏好" : "文件夹 " + scope.workspace;
   const verb = {create: "新增", update: "更新", delete: "删除"}[action];
   // A submitted write keeps its original scope, even if the user switches projects while waiting.
   $("memory-operation-status").hidden = false;
@@ -197,13 +351,17 @@ async function memoryOperation(operation) {
   }
   finally { memoryBusy = false; controls(); }
 }
-$("memory-refresh").addEventListener("click", () => void memoryOperation(loadMemories));
+$("memory-new").addEventListener("click", openMemoryEditor);
+$("memory-refresh").addEventListener("click", refreshMemoryPage);
 $("memory-reset").addEventListener("click", resetMemory);
-for (const id of ["memory-scope", "memory-global-consent"]) {
-  $(id).addEventListener("change", invalidateMemoryScope);
-}
+$("memory-scope").addEventListener("change", () => {
+  $("memory-global-consent").checked = false;
+  invalidateMemoryScope();
+});
+$("memory-global-consent").addEventListener("change", invalidateMemoryScope);
 $("memory-form").addEventListener("submit", (event) => {
   event.preventDefault();
+  if ($("memory-save").disabled) return;
   void memoryOperation(async (context) => {
     if (editingMemory && !memoryContextCurrent(editingMemory.context)) throw new Error("作用范围已变化，请重新查看条目");
     const fields = {topic: $("memory-topic").value, content: $("memory-content").value,
@@ -213,16 +371,110 @@ $("memory-form").addEventListener("submit", (event) => {
     await mutateMemory(editingMemory ? "update" : "create", context, fields);
   });
 });
-const tabs = ["answer", "review", "files", "trace", "tools", "context"];
+const tabs = ["answer", "review", "files", "progress", "trace", "tools", "context"];
 let serviceChecks = [], checkRows = [], finishedReading = false;
 let observedCalls = 0, observedTools = 0;
 
-function countInputs() {
-  text("input-count", $("input-files").value.split(/\r?\n/).filter(line => line.trim()).length);
+function workspaceInputs() {
+  return $("input-files").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 }
+function fileSize(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1048576) return Math.ceil(bytes / 1024) + " KB";
+  return Number((bytes / 1048576).toFixed(1)) + " MB";
+}
+function fileChip(name, detail, remove) {
+  const chip = node("div", "file-chip");
+  const type = name.match(/\.([a-z0-9]{1,5})$/i)?.[1].toUpperCase() || "文件";
+  if (["XLS", "XLSX", "TSV", "CSV"].includes(type)) chip.dataset.kind = "table";
+  const info = node("div", "file-info");
+  info.append(node("strong", "", name));
+  if (detail) info.append(node("small", "", detail));
+  chip.title = name;
+  chip.append(node("span", "file-type", type), info);
+  if (remove) {
+    const button = node("button", "", "×");
+    button.type = "button";
+    button.setAttribute("aria-label", "移除 " + name);
+    button.addEventListener("click", () => {
+      remove();
+      filesChanged();
+      $("task").focus();
+    });
+    chip.append(button);
+  }
+  return chip;
+}
+function countInputs() {
+  const paths = workspaceInputs(), list = $("attachments");
+  const count = attachments.size + paths.length;
+  text("input-count", count);
+  $("input-count").hidden = !count;
+  list.hidden = !count;
+  list.replaceChildren();
+  let large = false;
+  for (const [key, file] of attachments) {
+    list.append(fileChip(file.name, fileSize(file.size), () => attachments.delete(key)));
+    if (file.size > inputLimits.read) large = true;
+  }
+  paths.forEach((path, i) => list.append(fileChip(path, "工作文件夹", () => {
+    $("input-files").value = paths.filter((_, index) => index !== i).join("\n");
+  })));
+  $("attachment-note").hidden = !count;
+  text("attachment-note", large ? "有附件超过文本工具的单次读取上限 " + fileSize(inputLimits.read) + "，可能需要其他工具处理。" :
+    "发送时复制文件，原件保持不变。模型可通过工具读取文件内容。");
+}
+function filesChanged() {
+  formDirty = true;
+  pendingRunRequest = null;
+  error();
+  countInputs();
+}
+function addFiles(files) {
+  if (posting || !files.length || !inputLimits) return;
+  const names = new Set([...attachments.keys(), ...workspaceInputs().map(path => path.toLowerCase())]);
+  let bytes = [...attachments.values()].reduce((sum, file) => sum + file.size, 0);
+  for (const file of files) {
+    const key = file.name.toLowerCase();
+    if (key === "agents.md" || key.startsWith(".env")) return error("无法添加 " + file.name + "。工作规范自动读取，环境配置不作为附件。本次选择未添加。");
+    if (names.has(key)) return error("已存在同名文件「" + file.name + "」。请先移除原附件或重命名，本次选择未添加。");
+    names.add(key);
+    bytes += file.size;
+  }
+  if (names.size > inputLimits.count || bytes > inputLimits.bytes) {
+    return error("本次选择未添加。文件总计最多 " + inputLimits.count + " 个、" + fileSize(inputLimits.bytes) + "。");
+  }
+  for (const file of files) attachments.set(file.name.toLowerCase(), file);
+  filesChanged();
+  $("attachments").scrollTop = $("attachments").scrollHeight;
+  $("task").focus();
+}
+$("open-material").addEventListener("click", () => $("local-files").click());
+$("local-files").addEventListener("change", event => {
+  addFiles([...event.target.files]);
+  event.target.value = "";
+});
+$("task-form").addEventListener("dragover", event => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  if (!posting) $("task-form").classList.add("dragging");
+});
+$("task-form").addEventListener("dragleave", event => {
+  if (!$("task-form").contains(event.relatedTarget)) $("task-form").classList.remove("dragging");
+});
+$("task-form").addEventListener("drop", event => {
+  $("task-form").classList.remove("dragging");
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  if ([...event.dataTransfer.items].some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+    return error("请选择文件，不能直接添加文件夹。");
+  }
+  addFiles([...event.dataTransfer.files]);
+});
 function countChecks() {
   const count = serviceChecks.length + checkRows.length;
   text("check-count", count);
+  $("check-count").hidden = count === 0;
   $("add-check").disabled = count >= 20;
 }
 function addCheck(spec = {}) {
@@ -274,43 +526,122 @@ function setExample(kind) {
     : ["## 已完成", "## 待跟进", "已完成订单导入", "待跟进异常订单复核"].map(
         text => ({path: "handoff.md", text}));
   if (serviceChecks.length + checks.length > 20) return error("服务配置已占用检查名额，无法载入完整示例。");
-  if (($("task").value || checkRows.length || $("input-files").value) && !window.confirm("用示例替换当前目标、文件列表和任务验收条件？")) return;
+  if (hasDraft() && !window.confirm("用示例替换当前目标、文件列表和任务验收条件？")) return;
   formDirty = true;
   $("task").value = order
     ? "先记录计划。用加法工具算出 47 和 58 两批订单的总件数，再用乘法工具将结果乘以单价 3。把件数 quantity、单价 unit_price 和总金额 total 以数字写入 order.json，最后简要报告结果。"
     : "在 handoff.md 中编写项目交接清单，使用二级标题「已完成」和「待跟进」。在对应章节分别原样写入「已完成订单导入」和「待跟进异常订单复核」。最后概括文件内容。";
+  attachments.clear();
   $("input-files").value = ""; countInputs();
-  text("task-count", $("task").value.length + " 字");
+  controls();
   $("check-list").replaceChildren(); checkRows = [];
-  checks.forEach(addCheck); $("check-options").open = true;
+  checks.forEach(addCheck);
   $("task").focus();
 }
-$("input-files").addEventListener("input", () => { formDirty = true; countInputs(); });
-$("add-check").addEventListener("click", () => { formDirty = true; addCheck(); });
+for (const [key, dialog] of [["settings", "chat-settings"], ["help", "run-help"], ["check", "check-options"]]) {
+  $("open-" + key).addEventListener("click", () => {
+    if (key === "check") $("check-error").hidden = true;
+    $(dialog).showModal();
+  });
+  $("close-" + key).addEventListener("click", () => {
+    if (key === "settings" && !$("workspace").reportValidity()) return;
+    if (key === "check") {
+      for (const {path, expected} of checkRows) {
+        if (!path.reportValidity() || !expected.reportValidity()) return;
+      }
+    }
+    $(dialog).close();
+  });
+}
+$("workspace").addEventListener("invalid", () => {
+  if (!$("chat-settings").open) $("chat-settings").showModal();
+});
+$("check-options").addEventListener("invalid", () => {
+  if (!$("check-options").open) $("check-options").showModal();
+}, true);
+$("input-files").addEventListener("input", filesChanged);
+$("add-check").addEventListener("click", () => {
+  formDirty = true;
+  addCheck();
+  checkRows.at(-1).path.focus();
+});
+$("example-ask").addEventListener("click", () => {
+  if ($("task").value && !window.confirm("用示例问题替换当前文字？")) return;
+  $("task").value = "用一个生活中的例子，解释一下什么是机会成本。";
+  formDirty = true;
+  controls();
+  $("task").focus();
+});
 $("example-json").addEventListener("click", () => setExample("json"));
 $("example-text").addEventListener("click", () => setExample("text"));
 $("baseline").addEventListener("change", () => void compareSelected());
+$("open-progress").addEventListener("click", () => setTab("progress", true));
 $("open-review").addEventListener("click", () => setTab("review", true));
+$("outcome-summary").addEventListener("click", () => setTab("review", true));
+$("show-files").addEventListener("click", () => setTab("files", true));
 $("history-search").addEventListener("input", renderHistory);
+$("history-filter").addEventListener("change", renderHistory);
+function hasDraft() {
+  return Boolean($("task").value || checkRows.length || $("input-files").value || attachments.size);
+}
+function clearDraft() {
+  attachments.clear();
+  $("task").value = "";
+  $("input-files").value = "";
+  $("check-list").replaceChildren();
+  checkRows = [];
+  countChecks();
+  countInputs();
+  formDirty = false;
+  pendingRunRequest = null;
+}
+function canReplaceDraft() {
+  return !hasDraft()
+    || window.confirm("要替换尚未发送的问题、文件和验收条件吗？");
+}
 $("reset-task").addEventListener("click", () => {
-  if (formDirty && ($("task").value || checkRows.length || $("input-files").value) && !window.confirm("清空当前任务草稿并开始新任务？运行记录会保留。")) return;
-  $("task").value = ""; $("input-files").value = ""; text("task-count", "0 字");
-  $("check-list").replaceChildren(); checkRows = []; countChecks(); countInputs();
-  $("check-options").open = false; $("material-options").open = false;
-  currentSession = null; pendingRunRequest = null; formDirty = false; prefilledRun = "";
-  text("session-state", "先新建会话，或从历史任务继续。");
-  select(""); $("workspace").focus();
+  if (!canReplaceDraft()) return;
+  clearDraft();
+  if (selected || currentPage !== "studio") navigate("studio", "");
+  else select("");
+  $("task").focus();
+});
+$("edit-question").addEventListener("click", () => {
+  const metadata = snapshot?.metadata;
+  if (!metadata || !canReplaceDraft()) return;
+  if (serviceChecks.length + (metadata.task_checks?.length || 0) > 20) {
+    return error("固定检查过多，无法载入本次验收条件。");
+  }
+  clearDraft();
+  currentSession = null;
+  resumeId = null;
+  formDirty = true;
+  setWorkspace(metadata.workspace || $("workspace").value);
+  $("task").value = metadata.task;
+  const previous = metadata.uploaded_files || [];
+  $("input-files").value = (metadata.input_files || []).filter(name => name !== "AGENTS.md" && !previous.includes(name)).join("\n");
+  if (previous.length) error("重新提问时，请重新选择本地附件：" + previous.join("、"));
+  countInputs();
+  for (const spec of metadata.task_checks || []) addCheck(spec);
+  text("session-state", "重新提问会开始新对话。");
+  setTab("answer", true);
+  controls();
+  $("task").focus();
 });
 
 function setTab(name, focus = false) {
   if (!tabs.includes(name)) return;
   activeTab = name;
+  $("studio").dataset.view = name;
+  if (name !== "answer" || focus) window.scrollTo?.(0, 0);
   for (const key of tabs) {
     $("tab-" + key).setAttribute("aria-selected", String(key === name));
     $("tab-" + key).tabIndex = key === name ? 0 : -1;
     $("panel-" + key).hidden = key !== name;
   }
-  if (focus) $("tab-" + name).focus();
+  if (focus && name !== "answer") $("tab-" + name).focus();
+  if (name === "answer" && snapshot) $("open-review").focus({preventScroll: true});
+  if (name === "progress" && $("follow-logs").checked) $("logs").scrollTop = $("logs").scrollHeight;
 }
 function inlineContent(target, value) {
   const tick = String.fromCharCode(96);
@@ -416,33 +747,61 @@ function emptyAnswer(title, description) {
   $("answer").replaceChildren();
   $("answer").className = "answer-content";
   const empty = node("div", "answer-empty");
-  empty.append(node("span", "empty-orbit", "⌁"), node("h2", "", title), node("p", "", description));
+  empty.append(node("h2", "", title), node("p", "", description));
   $("answer").append(empty);
 }
+function turnCount(used, limit) {
+  return limit == null ? String(used) : used + " / " + limit;
+}
+function renderQuestion(metadata) {
+  const question = metadata?.mode === "approval_demo" ? "审批演练" : metadata?.task?.trim() || "问题";
+  const preview = question.split("\n", 3).join("\n");
+  const short = Array.from(preview).slice(0, 100).join("");
+  const overflow = short.length < question.length;
+  text("result-heading", overflow && !questionExpanded ? short.trimEnd() + "…" : question);
+  $("expand-question").hidden = !overflow;
+  $("expand-question").setAttribute("aria-expanded", String(questionExpanded));
+  text("expand-question", questionExpanded ? "收起问题" : "展开问题");
+}
+$("expand-question").addEventListener("click", () => {
+  questionExpanded = !questionExpanded;
+  renderQuestion(snapshot.metadata);
+  if (!questionExpanded) window.scrollTo?.(0, 0);
+});
 function render(value) {
   snapshot = value;
-  $("examples").hidden = true; $("answer-toolbar").hidden = false; $("verification-note").hidden = false;
-  text("result-heading", value.metadata?.mode === "approval_demo" ? "审批演练" : "任务结果");
+  $("examples").hidden = true; $("answer-toolbar").hidden = false; $("answer-foot").hidden = false;
+  $("studio").dataset.mode = "run";
+  $("result-header").hidden = false;
+  $("tabs").hidden = false;
+  $("stats").hidden = value.metadata?.mode === "approval_demo";
+  $("open-progress").hidden = !activeStatuses.has(value.status);
+  renderQuestion(value.metadata);
+  const sent = value.metadata?.uploaded_files || [];
+  if ($("sent-files").dataset.run !== value.run_id || $("sent-files").children.length !== sent.length) {
+    $("sent-files").dataset.run = value.run_id;
+    $("sent-files").hidden = !sent.length;
+    $("sent-files").replaceChildren(...sent.map(name => fileChip(name)));
+  }
   renderReview(value);
   const metadata = value.metadata || {}, result = value.result, config = metadata.config || {};
   renderSources(value.network || result?.network, result?.citation_check);
-  text("status", statuses[value.status] || value.status);
+  text("status", value.finalizing ? "正在保存结果" : statuses[value.status] || value.status);
+  $("status").dataset.status = value.status;
   text("overview-badge", value.finalizing ? "正在保存结果" : value.status === "unverified" ? "未验证" : statuses[value.status] || value.status);
   $("overview-badge").dataset.status = value.status;
-  $("status-symbol").dataset.state = value.status;
-  text("status-symbol", value.status === "completed" ? "✓" : ["failed", "verification_failed", "budget_exceeded"].includes(value.status) ? "!" : activeStatuses.has(value.status) ? "◌" : "○");
-  text("result-subtitle", metadata.task || "选择示例或填写任务目标");
-  $("result-subtitle").title = metadata.task || "";
+  text("result-subtitle", [config.model, metadata.started_at && dateText(metadata.started_at)].filter(Boolean).join(" · "));
   text("run-meta", displayRunId(value.run_id)); $("run-meta").title = value.run_id;
   text("metadata", pretty({metadata, sandbox: value.sandbox}));
   const seconds = result?.elapsed_seconds ?? (metadata.started_at && activeStatuses.has(value.status) ? (Date.now() - new Date(metadata.started_at).getTime()) / 1000 : undefined);
   const plan = value.state?.plan || [], completed = plan.filter((step) => step.status === "completed").length;
-  text("result-duration", "耗时 " + duration(seconds) + (plan.length ? " · " + completed + "/" + plan.length + " 步" : ""));
-  text("started-at", dateText(metadata.started_at)); text("finished-at", dateText(result?.finished_at)); text("elapsed", duration(seconds));
-  const usedTurns = result?.turns ?? observedTurn;
-  text("turn-progress", usedTurns + " / " + (config.max_turns ?? "—"));
-  text("overview-workspace", metadata.workspace || "—"); $("overview-workspace").title = metadata.workspace || "";
-  text("overview-model", config.model || metadata.mode || "—"); $("overview-model").title = config.model || "";
+  text("result-duration", duration(seconds));
+  text("started-at", dateText(metadata.started_at));
+  text("finished-at", activeStatuses.has(value.status) ? "运行中" : dateText(result?.finished_at));
+  text("elapsed", duration(seconds));
+  text("turn-progress", turnCount(result?.turns ?? observedTurn, config.max_turns));
+  text("overview-workspace", metadata.workspace || "未指定");
+  text("overview-model", config.model || metadata.mode || "未记录");
   const finalPolicy = metadata.final_response_policy === "reserve_last_turn" ? "最后一轮仅用于最终答复。" : "该历史运行未启用收尾轮次预留。";
   text("run-limits", metadata.mode === "approval_demo" ? "审批演练，不调用模型。" :
     "模型交互轮数：" + (result?.turns ?? "待统计") + " / " + (config.max_turns ?? "未知") + "；单次请求时限：" + (config.request_timeout_seconds ?? "未知") + " 秒；总时限：" + (config.total_timeout_seconds ?? "未知") + " 秒。" + finalPolicy);
@@ -484,15 +843,26 @@ function render(value) {
     else if (value.status === "interrupted") emptyAnswer("运行已中断", "未生成最终报告，可以查看已保存的执行轨迹。");
     else emptyAnswer(value.status === "awaiting_user" ? "需要补充信息" : value.status === "awaiting_approval" ? "等待你的决定" : "任务正在执行", "可以查看最新进展，最终回答将在这里呈现。");
   }
-  text("answer-label", result ? "本次任务的最终回复" : "等待任务结果");
+  $("show-files").hidden = !value.artifacts.length;
+  text("artifact-count", value.artifacts.length);
   text("verification", value.checks.verified ? "仅所配置检查项通过；其他需求仍需核对。" : value.checks.note);
   const attention = $("attention");
   const issues = [];
   if (result?.answer && !result.verified && reasons[result.reason]) issues.push(reasons[result.reason]);
   const failed = result?.operations?.filter(row => row.ok === false) || [];
-  if (failed.length) issues.push("工具失败 " + failed.length + " 次，涉及 " + [...new Set(failed.map(row => row.name))].join("、"));
+  if (failed.length) {
+    const names = [...new Set(failed.map(row => row.name))];
+    const labels = names.map(name => toolLabels[name] ? toolLabels[name] + " (" + name + ")" : name);
+    issues.push("工具调用失败 " + failed.length + " 次，涉及" + labels.join("、"));
+  }
   if (result?.unfinished_steps?.length) issues.push("计划中仍有 " + result.unfinished_steps.length + " 步未标记完成");
   if (result?.unresolved?.length) issues.push("待确认事项 " + result.unresolved.length + " 项");
+  const summary = [statuses[value.status] || value.status];
+  if (failed.length) summary.push(failed.length + " 次工具调用失败");
+  if (result?.unfinished_steps?.length) summary.push(result.unfinished_steps.length + " 步待完成");
+  if (result?.unresolved?.length) summary.push(result.unresolved.length + " 项待确认");
+  text("outcome-summary", summary.join(" · ") + "  ›");
+  $("outcome-summary").dataset.warning = String(issues.length > 0);
   attention.hidden = !issues.length;
   text("attention", issues.join(" · "));
   const report = $("completion-report");
@@ -568,11 +938,11 @@ function render(value) {
   if (!value.artifacts.length) artifacts.append(node("li", "empty-note", "本次运行没有生成文件，问答类任务可直接返回回答。"));
   text("file-count", value.artifacts.length);
   text("manifest-status", value.workspace_manifest?.complete ? "差异采集完整；工作副本：" + value.workspace_manifest.workspace : "差异尚未采集完整：" + (value.workspace_manifest?.errors || []).join(", "));
-  $("approval-section").hidden = !value.approval;
+  $("approval-section").hidden = !value.approval || value.approval.status !== "pending";
   text("approval", value.approval ? pretty(value.approval) : "");
   text("approve", value.approval?.type === "shell" ? "批准执行此命令" : "批准模拟操作");
   const question = value.question;
-  $("question-section").hidden = !question;
+  $("question-section").hidden = !question || question.status !== "pending";
   const questionKey = value.run_id + ":" + (question?.question_id || "");
   if ($("question-section").dataset.questionKey !== questionKey) {
     $("question-section").dataset.questionKey = questionKey;
@@ -583,19 +953,13 @@ function render(value) {
   text("question-state", question?.status === "answered" ? "回答已接收，正在继续原任务。" :
     question?.status === "expired" ? "问题已过期。" : question?.status === "cancelled" ? "问题已取消。" :
     "等待上限 " + duration(question?.wait_timeout_seconds) + "，计入任务总时限。回答仅补充任务信息。");
-  if (prefilledRun !== value.run_id && !formDirty && metadata.mode !== "approval_demo") {
-    setWorkspace(metadata.workspace || $("workspace").value);
-    $("check-list").replaceChildren(); checkRows = [];
-    if (serviceChecks.length + (metadata.task_checks?.length || 0) > 20) {
-      error("当前固定检查过多，未载入历史任务条件，请重新配置。");
-    } else {
-      for (const spec of metadata.task_checks || []) addCheck(spec);
+  if (prefilledRun !== value.run_id && value.metadata?.task) {
+    prefilledRun = value.run_id;
+    if (!formDirty && !currentSession) {
+      setWorkspace(metadata.workspace || $("workspace").value);
+      resumeId = metadata.session_id || null;
+      text("session-state", resumeId ? "发送后将接续这条记录所属的会话。" : "这条记录没有可续接的会话，发送将开始新对话。");
     }
-    countChecks();
-    $("input-files").value = (metadata.input_files || []).join("\n");
-    countInputs();
-    $("task").value = metadata.task || "";
-    text("task-count", $("task").value.length + " 字"); prefilledRun = value.run_id;
   }
   controls();
 }
@@ -604,9 +968,16 @@ function eventHint(event) {
   let hint = data.name || data.reason || data.code || data.decision || "";
   if (event.type === "model_responded") hint = data.message?.content?.trim().split(/\r?\n/)[0] || "工具调用响应";
   if (event.type === "tool_requested") {
-    try { const args = JSON.parse(data.arguments); hint += " · " + (args.path || args.query || args.url || args.document_id || ""); } catch {}
+    try {
+      const args = JSON.parse(data.arguments);
+      const target = args.path || args.query || args.url || args.document_id;
+      if (target) hint += " · " + target;
+    } catch {}
   }
-  if (event.type === "tool_responded" && data.result) hint += " · " + (data.result.ok ? "成功" : "失败") + (data.result.error ? " · " + data.result.error : "");
+  if (event.type === "tool_responded" && data.result) {
+    const code = data.result.error;
+    hint += " · " + (data.result.ok ? "成功" : toolErrors[code] || code || "失败");
+  }
   if (event.type === "network_operation") hint = data.name + " · " + data.elapsed_seconds + " 秒 · " + (data.error || "成功");
   if (event.type === "plan_updated") hint = data.reason || "";
   if (event.type === "tool_dispatch_blocked" && data.reason === "tool_call_limit") {
@@ -655,6 +1026,7 @@ function appendBounded(container, child) {
 function appendEvent(event) {
   if (seen.has(event.sequence)) return;
   seen.add(event.sequence);
+  recordToolEvent(event);
   appendBounded($("events"), eventDetails(event));
   if (["tool_requested", "tool_responded", "tool_dispatch_blocked"].includes(event.type)) {
     appendBounded($("tool-events"), eventDetails(event)); $("tools-empty").hidden = true;
@@ -672,7 +1044,7 @@ function appendEvent(event) {
   const tag = node("span", "log-level", level); tag.dataset.level = level;
   let logHint = eventHint(event);
   if (event.type === "model_responded") logHint = event.data.message?.content ? "收到文本回复 · " + event.data.message.content.length + " 字" : "模型选择工具";
-  if (event.type === "model_requested") logHint = "第 " + (event.data.turn || "—") + " 轮交互";
+  if (event.type === "model_requested" && event.data.turn) logHint = "第 " + event.data.turn + " 轮交互";
   if (event.type === "plan_updated") logHint = "已保存步骤与完成条件";
   if (event.type === "run_finished") logHint = statuses[event.data.status] || event.data.reason || "";
   row.append(node("span", "log-time", dateText(event.timestamp, true)), tag,
@@ -693,20 +1065,82 @@ function validRunId(value) {
 function displayRunId(value) {
   return value.length <= 16 ? value : value.slice(0, 8) + "…" + value.slice(-6);
 }
+const historySelection = new Set();
+let managing = false, visibleRecords = [], deleting = [], historyGeneration = 0;
+function updateSelection() {
+  $("batch-tools").hidden = !managing;
+  text("manage-history", managing ? "完成" : "批量管理");
+  $("select-history").disabled = !visibleRecords.length;
+  $("select-history").checked = !!visibleRecords.length && visibleRecords.length === historySelection.size;
+  $("select-history").indeterminate = historySelection.size > 0 && historySelection.size < visibleRecords.length;
+  $("delete-selection").disabled = !historySelection.size;
+  text("delete-selection", historySelection.size ? "删除所选（" + historySelection.size + "）" : "删除所选");
+}
+function confirmDelete(ids) {
+  if (!ids.length || posting) return;
+  deleting = ids;
+  text("delete-title", "永久删除 " + ids.length + " 条历史记录？");
+  const records = runs.filter(row => ids.includes(row.run_id));
+  text("delete-preview", records.slice(0, 3).map(row => clipped(row.task.trim() || row.run_id, 56)).join("\n")
+    + (ids.length > 3 ? "\n另有 " + (ids.length - 3) + " 条记录" : ""));
+  $("delete-error").hidden = true;
+  $("delete-dialog").showModal();
+}
+$("manage-history").addEventListener("click", () => {
+  managing = !managing;
+  historySelection.clear();
+  $("history-notice").hidden = true;
+  renderHistory();
+});
+$("select-history").addEventListener("change", event => {
+  historySelection.clear();
+  if (event.target.checked) for (const id of visibleRecords) historySelection.add(id);
+  lastHistoryKey = "";
+  renderHistory();
+});
+$("delete-selection").addEventListener("click", () => confirmDelete([...historySelection]));
+$("cancel-delete").addEventListener("click", () => $("delete-dialog").close());
+$("delete-dialog").addEventListener("cancel", event => { if (posting) event.preventDefault(); });
+$("confirm-delete").addEventListener("click", async () => {
+  if (posting || !deleting.length) return;
+  posting = true; controls();
+  $("confirm-delete").disabled = $("cancel-delete").disabled = true;
+  try {
+    const {deleted} = await api("/api/history/delete", {ids: deleting});
+    historyGeneration++;
+    runs = runs.filter(row => !deleted.includes(row.run_id));
+    historySelection.clear();
+    managing = false;
+    if (deleted.includes(selected)) select("", currentPage);
+    renderHistory();
+    $("delete-dialog").close();
+    text("history-notice", "已删除 " + deleted.length + " 条历史记录。");
+    $("history-notice").hidden = false;
+    deleting = [];
+  } catch (e) {
+    text("delete-error", e.message === "run_delete_blocked" ? "任务正在运行或清理尚未完成，无法删除。" :
+      "未能确认全部删除，请刷新列表核对。");
+    $("delete-error").hidden = false;
+  } finally {
+    nextHistory = 0;
+    posting = false; controls();
+    $("confirm-delete").disabled = $("cancel-delete").disabled = false;
+  }
+});
 function renderHistory() {
   const query = ($("history-search").value || "").trim().toLowerCase();
-  const historyKey = pretty([runs, selected, query]);
+  const filter = $("history-filter").value;
+  const historyKey = pretty([runs, selected, query, filter, managing]);
   if (historyKey === lastHistoryKey) return;
   lastHistoryKey = historyKey;
-  const list = $("history"); list.replaceChildren();
-  const empty = node("option", "", "选择历史运行"); empty.value = ""; list.append(empty);
-  for (const run of runs) {
-    const option = node("option", "", displayRunId(run.run_id) + " · " + (statuses[run.status] || run.status) + " · " + run.task.slice(0, 32));
-    option.value = run.run_id; list.append(option);
-  }
-  list.value = selected;
-  const recent = $("recent-runs"); recent.replaceChildren();
-  const matches = runs.filter(run => [run.run_id, run.task, run.model, statuses[run.status]].join(" ").toLowerCase().includes(query));
+  const recent = $("recent-runs");
+  recent.replaceChildren();
+  const matches = runs.filter(run => {
+    if (filter === "active" && !activeStatuses.has(run.status)) return false;
+    if (filter === "failed" && !["failed", "interrupted", "budget_exceeded", "verification_failed"].includes(run.status)) return false;
+    if (filter && !["active", "failed"].includes(filter) && run.status !== filter) return false;
+    return [run.run_id, run.task, run.model, statuses[run.status]].join(" ").toLowerCase().includes(query);
+  });
   const baseline = $("baseline"), previous = baseline.value;
   const prompt = node("option", "", "选择基准运行"); prompt.value = ""; baseline.replaceChildren(prompt);
   for (const run of runs) {
@@ -718,19 +1152,57 @@ function renderHistory() {
   if (!baseline.value) $("comparison").replaceChildren();
   baseline.disabled = baseline.children.length === 1;
   if (baseline.disabled) prompt.textContent = "暂无其他已结束的模型运行";
+  visibleRecords = matches.filter(row => !activeStatuses.has(row.status)).map(row => row.run_id);
+  for (const id of historySelection) if (!visibleRecords.includes(id)) historySelection.delete(id);
+  updateSelection();
+  let lastDay = "";
   for (const run of matches) {
+    const day = run.started_at ? new Date(run.started_at).toLocaleDateString("zh-CN", {year: "numeric", month: "long", day: "numeric"}) : "较早的记录";
+    if (day !== lastDay) recent.append(node("h2", "history-day", day));
+    lastDay = day;
+    const row = node("div", "history-row");
+    const active = activeStatuses.has(run.status);
+    if (managing) {
+      const box = node("input");
+      box.type = "checkbox"; box.disabled = active; box.checked = historySelection.has(run.run_id);
+      box.setAttribute("aria-label", "选择 " + displayRunId(run.run_id));
+      box.addEventListener("change", () => {
+        if (box.checked) historySelection.add(run.run_id);
+        else historySelection.delete(run.run_id);
+        updateSelection();
+      });
+      row.append(box);
+    }
     const button = node("button", "recent-run"); button.type = "button"; button.setAttribute("aria-current", String(run.run_id === selected));
     const detail = node("span", "recent-run-text");
-    detail.append(node("strong", "", run.task || "未命名任务"), node("small", "", (statuses[run.status] || run.status) + " · " + displayRunId(run.run_id)));
-    const state = node("span", "recent-state"); state.dataset.state = run.status;
-    button.append(node("span", "recent-run-icon", "▤"), detail, state);
-    button.addEventListener("click", () => select(run.run_id)); recent.append(button);
+    const time = run.started_at && new Date(run.started_at).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
+    const metadata = [time, run.model, displayRunId(run.run_id)].filter(Boolean);
+    detail.append(node("strong", "", run.task || "未命名任务"), node("small", "", metadata.join(" · ")));
+    const state = node("span", "status-badge", statuses[run.status] || run.status);
+    state.dataset.status = run.status;
+    button.append(detail, state);
+    button.title = run.task;
+    button.addEventListener("click", () => navigate("studio", run.run_id));
+    row.append(button);
+    if (!managing && !active) {
+      const trash = node("button", "icon-button trash");
+      trash.type = "button";
+      trash.title = "删除记录";
+      trash.setAttribute("aria-label", "删除记录 " + displayRunId(run.run_id));
+      trash.addEventListener("click", () => confirmDelete([run.run_id]));
+      row.append(trash);
+    }
+    recent.append(row);
   }
-  if (!matches.length) recent.append(node("p", "empty-note", query ? "没有匹配的任务" : "任务开始后会保存在这里"));
+  if (!matches.length) recent.append(node("p", "empty-note", query || filter ? "没有匹配的任务" : "任务开始后会保存在这里"));
+  $("history").replaceChildren(recent);
   text("history-count", matches.length + " 项");
 }
 async function loadHistory() {
-  const value = await api("/api/runs"); runs = value.runs; renderHistory(); controls();
+  const generation = historyGeneration;
+  const value = await api("/api/runs");
+  if (generation !== historyGeneration) return;
+  runs = value.runs; renderHistory(); controls();
 }
 async function poll() {
   if (loading) return;
@@ -751,20 +1223,41 @@ async function poll() {
     }
     if (generation !== epoch) return;
     if (!activeStatuses.has(value.status)) {
+      if (value.result?.operations?.some(op => op.turn == null || op.elapsed_ms == null)) renderOperations(value.result);
       finishedReading = true;
       nextHistory = 0;
-    } else {
-      text("stat-calls", observedCalls); text("stat-tools", observedTools);
-      text("turn-progress", observedTurn + " / " + (value.metadata.config?.max_turns ?? "—"));
     }
-  } catch (e) { if (generation === epoch) error("读取失败：" + e.message + "。请检查服务状态或刷新页面；不会自动重新提交任务。"); }
+    if (!value.result) {
+      text("stat-calls", observedCalls); text("stat-tools", observedTools);
+      text("turn-progress", turnCount(observedTurn, value.metadata.config?.max_turns));
+    }
+  } catch (e) {
+    if (generation !== epoch) return;
+    if (e.message === "run_not_found" && run) {
+      select("", currentPage);
+      error("这条历史记录已删除或不存在，可以直接开始新对话。");
+    } else error("读取失败：" + e.message + "。请检查服务状态或刷新页面；不会自动重新提交任务。");
+  }
   finally { loading = false; }
 }
-function select(run) {
+function select(run, page = "studio") {
+  currentSession = null;
+  resumeId = null;
+  prefilledRun = "";
+  questionExpanded = false;
+  pendingRunRequest = null;
+  text("session-state", "发送首个问题时自动创建会话。");
+  $("session-state").title = "";
   finishedReading = false; observedCalls = 0; observedTools = 0;
+  toolEvents.clear();
+  $("studio").dataset.mode = run ? "run" : "new";
+  $("result-header").hidden = true;
+  $("tabs").hidden = !run;
+  $("open-progress").hidden = true;
+  for (const name of tabs) $("panel-" + name).scrollTop = 0;
   $("baseline").value = ""; $("comparison").replaceChildren();
-  $("examples").hidden = !!run; $("answer-toolbar").hidden = true; $("verification-note").hidden = true;
-  text("result-heading", "运行工作区"); text("answer-label", "运行结果");
+  $("examples").hidden = !!run; $("answer-toolbar").hidden = true; $("answer-foot").hidden = true;
+  text("result-heading", "");
   lastNetworkKey = ""; $("web-sources").replaceChildren(); renderReview(null);
   epoch++; selected = run; cursor = 0; snapshot = null; seen.clear();
   observedTurn = 0; displayedLogs = 0; lastAnswerKey = ""; lastPlanKey = ""; lastReportKey = "";
@@ -772,10 +1265,10 @@ function select(run) {
   $("events").replaceChildren(); $("tool-events").replaceChildren(); $("tools-empty").hidden = false;
   $("logs").replaceChildren(node("p", "console-empty", "等待任务事件…"));
   text("event-count", "0 条事件"); text("log-count", "0 条日志");
-  for (const id of ["started-at", "finished-at", "elapsed", "turn-progress", "overview-workspace", "overview-model", "run-meta"]) { text(id, "—"); $(id).title = ""; }
+  for (const id of ["started-at", "finished-at", "elapsed", "turn-progress", "overview-workspace", "overview-model", "run-meta"]) { text(id, ""); $(id).title = ""; }
   text("status", run ? "读取运行记录…" : "准备就绪"); text("overview-badge", "待运行");
-  $("overview-badge").dataset.status = "idle"; $("status-symbol").dataset.state = "idle"; text("status-symbol", "○");
-  text("result-subtitle", "选择示例或填写任务目标"); text("result-duration", "等待开始新的任务");
+  $("overview-badge").dataset.status = "idle";
+  text("result-subtitle", ""); text("result-duration", "");
   $("result-subtitle").title = ""; text("verification", "回答与模型自检会如实记录；未配置通用结果验证器。");
   text("plan-progress", "等待规划"); $("plan-progress-bar").value = 0;
   $("plan").replaceChildren(node("li", "empty-note", "尚无计划，简单问答可直接回答"));
@@ -786,60 +1279,83 @@ function select(run) {
   $("approval-section").hidden = true;
   $("question-section").hidden = true; $("user-answer").value = "";
   $("completion-report").replaceChildren(); $("attention").hidden = true;
-  emptyAnswer(run ? "正在读取运行记录" : "让想法成为结果", run ? "正在恢复本次回答与执行轨迹。" : "从下方示例开始，或在任务配置中定义交付物。");
-  localStorage.setItem("harness.run", run);
-  window.history.replaceState(null, "", run ? "#" + run : location.pathname);
-  $("history").value = run;
+  emptyAnswer(run ? "正在读取运行记录" : "让想法成为结果", run ? "正在恢复本次回答与执行轨迹。" : "填写任务目标，或选择一个示例开始。");
+  window.history.replaceState(null, "", pagePath(page, run));
+  for (const name of Object.keys(pages)) $("nav-" + name).href = pagePath(name, run);
   renderHistory(); setTab("answer");
-  error(); controls(); void poll();
+  window.scrollTo?.(0, 0);
+  error(); controls(); return poll();
 }
 async function submit(mode) {
   if (posting) return;
+  const generation = epoch;
   posting = true; controls(); error();
   try {
     const body = {task: mode === "approval_demo" ? "模拟审批演练" : $("task").value,
-      workspace: $("workspace").value, input_files: $("input-files").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean), mode};
+      workspace: $("workspace").value, input_files: mode === "model" ? workspaceInputs() : [], mode};
     if (mode === "model") {
-      if (!currentSession) throw new Error("请先新建会话或在历史会话继续");
+      if (!currentSession) {
+        const session = await requestSession(resumeId);
+        if (generation !== epoch) return;
+        currentSession = session;
+      }
+      body.model_profile = $("switch-model").dataset.profile;
       body.checks = taskChecks();
       body.session_id = currentSession.session_id;
       const key = pretty(body);
       if (pendingRunRequest?.key !== key) pendingRunRequest = {key, id: crypto.randomUUID().replaceAll("-", "")};
       body.request_id = pendingRunRequest.id;
     }
-    const value = await api("/api/runs", body);
-    pendingRunRequest = null;
-    nextHistory = 0; select(value.run_id);
+    const value = await api("/api/runs", body, mode === "model" ? attachments : null);
+    if (generation !== epoch) return;
+    if (mode === "model") clearDraft();
+    nextHistory = 0;
+    if (currentPage !== "studio") showPage("studio");
+    if (selected) window.history.pushState(null, "", pagePath("studio", value.run_id));
+    select(value.run_id);
   } catch (e) {
+    if (generation !== epoch) return;
     if (e.message === "invalid_task_checks") {
-      $("check-options").open = true;
-      error("请检查文件相对路径、JSON 指针和标量。字符串值需要英文双引号。");
+      if (!$("check-options").open) $("check-options").showModal();
+      text("check-error", "请检查文件相对路径、JSON 指针和标量。字符串值需要英文双引号。");
+      $("check-error").hidden = false;
     } else if (e.message === "verification_script_missing") {
-      error("请在输入材料中逐行填写固定验收脚本的相对路径，文件名需与服务配置一致。");
-    } else error("提交失败：" + e.message + "。可查看运行记录确认是否已启动。");
+      error("请添加服务配置指定的验收脚本。若脚本位于子目录，请在「选项」中保留其相对路径。");
+    } else if (e.message === "session_missing_or_expired") {
+      currentSession = null;
+      error("这段对话已过期。要保留输入并独立提问，请在「选项」中选择「新建会话」。");
+    } else if (e.message === "workspace_must_exist") {
+      error("工作文件夹不存在，请在「选项」中修改路径。");
+    } else error(reasons[e.message] || "提交失败：" + e.message + "。可在历史记录中核对是否已启动。");
   }
   finally { posting = false; controls(); }
 }
+function requestSession(id) {
+  return id ? api("/api/sessions/" + id) : api("/api/sessions", {workspace: $("workspace").value});
+}
 async function chooseSession(continuing) {
   if (posting) return;
+  const generation = epoch;
+  const id = continuing ? snapshot.metadata.session_id : null;
   posting = true; controls(); error();
   try {
-    if (continuing && formDirty && ($("task").value || checkRows.length || $("input-files").value)
+    if (continuing && formDirty && hasDraft()
         && !window.confirm("继续会话将新建任务，清空当前目标、材料和任务验收条件。继续吗？")) return;
-    const session = continuing ? await api("/api/sessions/" + snapshot.metadata.session_id) :
-      await api("/api/sessions", {workspace: $("workspace").value});
+    const session = await requestSession(id);
+    if (generation !== epoch) return;
     currentSession = session;
+    resumeId = continuing ? session.session_id : null;
     setWorkspace(session.project);
-    text("session-state", "会话 " + session.session_id + " · 过期时间 " + dateText(session.expires_at));
-    if (continuing) {
-      $("task").value = ""; text("task-count", "0 字");
-      $("input-files").value = ""; countInputs();
-      $("check-list").replaceChildren(); checkRows = []; countChecks();
-      $("task").focus();
-    }
+    text("session-state", "会话 " + displayRunId(session.session_id) + " · " + dateText(session.expires_at) + " 到期");
+    $("session-state").title = session.session_id;
+    if (continuing) clearDraft();
+    if ($("chat-settings").open) $("chat-settings").close();
+    $("task").focus();
     formDirty = true; pendingRunRequest = null;
   } catch (e) {
+    if (generation !== epoch) return;
     currentSession = null;
+    resumeId = id;
     text("session-state", "会话不可用：" + e.message + "。请核对服务或明确新建会话。");
     error("会话操作失败：" + e.message);
   } finally { posting = false; controls(); }
@@ -873,16 +1389,31 @@ async function answerQuestion() {
 }
 $("question-form").addEventListener("submit", (event) => { event.preventDefault(); void answerQuestion(); });
 $("user-answer").addEventListener("input", controls);
-$("task-form").addEventListener("submit", (event) => { event.preventDefault(); void submit("model"); });
-$("demo").addEventListener("click", () => void submit("approval_demo"));
+$("task-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if ($("start").disabled || $("chat-settings").open || $("check-options").open) return;
+  void submit("model");
+});
+$("demo").addEventListener("click", () => {
+  $("run-help").close();
+  $("chat-settings").close();
+  void submit("approval_demo");
+});
 $("cancel").addEventListener("click", () => void action("cancel"));
 $("approve").addEventListener("click", () => void action("approve"));
 $("reject").addEventListener("click", () => void action("reject"));
-$("history").addEventListener("change", () => select($("history").value));
-$("task").addEventListener("input", () => { formDirty = true; text("task-count", $("task").value.length + " 字"); });
-$("workspace").addEventListener("input", () => { formDirty = true; currentSession = null;
+$("task").addEventListener("input", () => { formDirty = true; controls(); });
+$("task").addEventListener("keydown", event => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    event.preventDefault();
+    if (!$("start").disabled) $("task-form").requestSubmit();
+  }
+});
+$("workspace").addEventListener("input", () => { formDirty = true; currentSession = null; resumeId = null;
+  $("memory-global-consent").checked = false;
   invalidateMemoryScope();
-  text("session-state", "项目目录已改变，请新建会话。"); controls(); });
+  $("session-state").title = "";
+  text("session-state", "已切换文件夹，下次发送会开始新对话。"); controls(); });
 $("clear-logs").addEventListener("click", clearLogs);
 $("open-trace").addEventListener("click", () => setTab("trace", true));
 $("logs").addEventListener("keydown", (event) => {
@@ -908,27 +1439,32 @@ for (const name of tabs) {
 }
 $("copy-answer").addEventListener("click", async () => {
   if (!snapshot?.result?.answer) return;
-  try { await navigator.clipboard.writeText(snapshot.result.answer); text("copy-answer", "已复制"); }
-  catch { text("copy-answer", "复制失败"); }
-  setTimeout(() => text("copy-answer", "复制回答"), 1600);
+  try { await navigator.clipboard.writeText(snapshot.result.answer); text("copy-state", "已复制"); }
+  catch { text("copy-state", "复制失败"); }
+  setTimeout(() => text("copy-state", ""), 1600);
 });
 async function boot() {
   try {
     const session = await api("/api/session"); token = session.token;
+    inputLimits = {bytes: session.input_bytes, count: session.input_count, read: session.read_bytes};
     serviceChecks = session.check_ids;
     countChecks();
     if (serviceChecks.length) {
       const scripts = session.verification_scripts;
       text("check-policy", "固定检查 · " + serviceChecks.join("、") + "。可在下方追加条件。"
-        + (scripts.length ? "请在输入材料中列出验收脚本 " + scripts.join("、") + "。脚本仅供执行器使用。" : ""));
+        + (scripts.length ? "请添加验收脚本 " + scripts.join("、") + "。脚本仅供执行器使用。" : ""));
     }
-    text("service-model", session.model);
-    setWorkspace(session.default_workspace);
+    bindModels(session.models);
+    defaultWorkspace = session.default_workspace;
+    setWorkspace(defaultWorkspace);
     text("network-notice", session.network_available ? "联网已启用：搜索词和待读网址会发送给 Tavily，模型可在预算内自动调用。" :
       session.network_enabled ? "联网不可用：尚未配置 Tavily 密钥。" : "联网默认关闭；启用后搜索词和待读网址会发送给 Tavily。");
-    const run = location.hash.slice(1) || localStorage.getItem("harness.run") || "";
+    const page = pageFromLocation();
+    const run = location.hash.slice(1);
     await loadHistory(); nextHistory = Date.now() + 3000;
-    select(validRunId(run) ? run : (runs.find((r) => activeStatuses.has(r.status))?.run_id || ""));
+    await select(validRunId(run) ? run : (runs.find(r => activeStatuses.has(r.status))?.run_id || ""), page);
+    bindNavigation();
+    showPage(page);
     if (session.process_control_blocked) error("遗留容器清理未确认，新任务已阻止；请核查运行记录中的 sandbox.json。");
     setInterval(() => void poll(), 700);
   } catch (e) { error("连接服务失败：" + e.message + "。请确认服务已启动并刷新页面。"); }

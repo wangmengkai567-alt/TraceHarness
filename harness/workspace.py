@@ -50,11 +50,16 @@ def ordinary(root, name):
     return path
 
 
-def input_names(source, names):
+def input_names(source, names, *, uploads=None):
     if any(part.casefold() in {".redis", ".memory"} for part in source.resolve().parts):
         raise FileError("input_file_excluded")
     if not isinstance(names, list) or len(names) > INPUT_FILES:
         raise FileError("input_files_must_be_explicit_list")
+    uploads = uploads or {}
+    for name in uploads:
+        if ("/" in name or name.casefold() == "agents.md" or len(name.encode("utf-8")) > 255
+                or any(c in name for c in '<>"|?*')):
+            raise FileError("invalid_attachment_name")
     result = []
     total = 0
     for name in names:
@@ -71,18 +76,25 @@ def input_names(source, names):
             result.append("AGENTS.md")
     if len(result) > INPUT_FILES:
         raise FileError("input_file_limit")
+    # 附件只占用副本中的文件名，不能与同批材料中的子目录冲突。
+    attached = {name.casefold() for name in uploads}
     for name in result:
-        path = ordinary(source, name)
-        if not path.is_file():
-            raise FileError("input_must_be_regular_file")
-        total += path.stat().st_size
+        if name in uploads:
+            total += len(uploads[name])
+        else:
+            if name.partition("/")[0].casefold() in attached:
+                raise FileError("duplicate_input_file")
+            path = ordinary(source, name)
+            if not path.is_file():
+                raise FileError("input_must_be_regular_file")
+            total += path.stat().st_size
         if total > INPUT_BYTES:
             raise FileError("input_byte_limit")
     return result
 
 
 class Workspace:
-    def __init__(self, source, names, store, *, verification_scripts=()):
+    def __init__(self, source, names, store, *, verification_scripts=(), uploads=None):
         self.store = store
         self.source = source
         self.root = store.directory / "workspace"
@@ -92,13 +104,17 @@ class Workspace:
         self.final_files = {}
         self.rules = None
         total = 0
-        names = input_names(source, names)
+        uploads = uploads or {}
+        names = input_names(source, names, uploads=uploads)
         if not set(verification_scripts).issubset(names):
             raise FileError("verification_script_missing")
         for name in names:
-            path = ordinary(source, name)
-            with path.open("rb") as stream:
-                raw = stream.read(INPUT_BYTES - total + 1)
+            if name in uploads:
+                raw = uploads[name]
+            else:
+                path = ordinary(source, name)
+                with path.open("rb") as stream:
+                    raw = stream.read(INPUT_BYTES - total + 1)
             total += len(raw)
             if total > INPUT_BYTES:
                 raise FileError("input_byte_limit")
