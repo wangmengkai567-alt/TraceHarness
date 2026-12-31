@@ -527,8 +527,8 @@ tbody tr:hover { background: #faf9fe; }
 .data-table :is(td, th):not(:first-child) { text-align: right; }
 .operation-table .data-table :is(td, th) { text-align: left; }
 .operation-table :is(td, th):first-child { width: 16%; white-space: nowrap; }
-.operation-table[data-timing] .data-table :is(td, th):last-child { text-align: right; }
-.operation-table[data-timing] td:last-child { white-space: nowrap; }
+.operation-table .data-table :is(td, th):last-child { text-align: right; }
+.operation-table td:last-child { white-space: nowrap; }
 .tool-name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; }
 .tool-name strong { font-weight: 600; }
 .tool-name code { font: 14px/1.5 var(--mono); color: var(--muted); }
@@ -640,8 +640,8 @@ pre { padding: 16px; border-radius: 9px; font: 15px/1.7 var(--mono); max-height:
   .operation-table td:has(.outcome) { grid-column: 2; grid-row: 1; justify-self: end; }
   .operation-table td:has(.tool-name) strong { color: var(--ink); font-size: 16px; }
   .operation-table .data-table td:first-child { text-align: left; }
-  .operation-table[data-timing] .data-table td:last-child { grid-column: 2; white-space: normal; }
-  .operation-table[data-timing] td:last-child::before { content: attr(data-label) " "; }
+  .operation-table .data-table td:last-child { grid-column: 2; white-space: normal; }
+  .operation-table td:last-child::before { content: attr(data-label) " "; }
   .log-row { grid-template-columns: auto 1fr; gap: 3px 14px; }
   .log-message { grid-column: 1 / -1; }
   .usage-totals { display: grid; }

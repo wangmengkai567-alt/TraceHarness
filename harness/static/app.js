@@ -13,58 +13,71 @@ let editingMemory = null, memoryBusy = false, memoryGeneration = 0;
 let lastReportKey = "";
 let displayedLogs = 0, observedTurn = 0, lastAnswerKey = "", lastPlanKey = "", lastHistoryKey = "", prefilledRun = "", formDirty = false;
 const seen = new Set();
-const statuses = {running: "运行中", verifying: "正在检查", awaiting_approval: "等待审批", cancelling: "正在取消", cancelled: "已取消", completed: "指定检查通过", verification_failed: "检查失败", unverified: "已结束 · 未验证", failed: "执行失败", budget_exceeded: "预算耗尽", interrupted: "运行已中断"};
-const activeStatuses = new Set(["running", "verifying", "awaiting_approval", "cancelling"]);
-statuses.awaiting_user = "等待你的回答";
-activeStatuses.add("awaiting_user");
-const reasons = {configured_checks_failed: "配置检查未全部通过，详见检查证据。", repeated_tool_failure: "连续相同工具失败达到上限，已停止派发。", tool_call_limit: "剩余工具预算不足，已阻止整批调用。", process_termination_unconfirmed: "Docker 客户端或容器清理未确认；已停止后续操作，请核查 sandbox.json 中的资源。", turn_limit: "已达到模型交互轮数上限，未收到有效的最终答复。请查看执行轨迹；需要继续时可调整 max_turns 后发起新任务。", model_call_limit: "已达到模型请求次数上限（包含重试），未收到最终答复。", total_timeout: "已达到本次运行的总时长上限。", input_char_limit: "模型输入超过上下文字符预算。", model_request_timeout: "模型请求超时，有限重试后仍未成功。"};
-Object.assign(reasons, {
+const statuses = {
+  running: "运行中", verifying: "正在检查", awaiting_approval: "等待审批", cancelling: "正在取消",
+  cancelled: "已取消", completed: "指定检查通过", verification_failed: "检查失败", unverified: "已结束 · 未验证",
+  failed: "执行失败", budget_exceeded: "预算耗尽", interrupted: "运行已中断", awaiting_user: "等待你的回答",
+};
+const activeStatuses = new Set(["running", "verifying", "awaiting_approval", "awaiting_user", "cancelling"]);
+const reasons = {
+  configured_checks_failed: "配置检查未全部通过，详见检查证据。", repeated_tool_failure: "连续相同工具失败达到上限，已停止派发。",
+  tool_call_limit: "剩余工具预算不足，已阻止整批调用。",
+  process_termination_unconfirmed: "Docker 客户端或容器清理未确认；已停止后续操作，请核查 sandbox.json 中的资源。",
+  turn_limit: "已达到模型交互轮数上限，未收到有效的最终答复。请查看执行轨迹；需要继续时可调整 max_turns 后发起新任务。",
+  model_call_limit: "已达到模型请求次数上限（包含重试），未收到最终答复。", total_timeout: "已达到本次运行的总时长上限。",
+  input_char_limit: "模型输入超过上下文字符预算。", model_request_timeout: "模型请求超时，有限重试后仍未成功。",
   session_pending_mismatch: "工具反馈与待处理的调用不一致，已保留原记录并停止运行。",
   workspace_collection_incomplete: "产物扫描未完成，无法确认最终结果。请查看工作区清单。",
   verified_file_changed: "受检文件在验收后发生变化或被删除，最终产物未通过核对。",
   model_completion_token_limit: "模型生成达到单次 token 上限，响应被截断。",
   completion_token_limit: "模型生成达到单次 token 上限，未取得完整答复。可调整 max_completion_tokens 后重新运行。",
-  model_incomplete_response: "模型返回了未完成的响应，请查看错误事件与配置。",
-  model_content_filtered: "模型服务过滤了响应，未取得可用答复。",
-});
-const eventNames = {file_edited: "文件写入差异", verified_file_changed: "受检文件已变化", workspace_prepared: "材料已复制", workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
-Object.assign(eventNames, {network_request: "发送网络请求", network_response: "收到网络响应", network_error: "网络错误",
-  network_retry_scheduled: "网络请求重试", network_operation: "联网工具结束", model_concise_answer_requested: "请求精简收尾"});
-Object.assign(eventNames, {user_question_requested: "等待用户回答", user_answer_received: "已接收回答",
-  user_answer_used: "回答已进入模型请求", user_question_expired: "问题已过期", user_question_cancelled: "问题已取消",
-  tool_batch_rejected: "整批工具已拒绝"});
-reasons.user_wait_timeout = "等待用户回答超过时限，任务已结束。";
-Object.assign(eventNames, {session_loaded: "会话已加载", session_group_saved: "会话交互已保存",
-  session_run_finished: "会话运行状态已保存", session_error: "会话存储错误"});
-Object.assign(reasons, {redis_unavailable: "Redis 不可达，任务已停止。", session_missing_or_expired: "会话不存在或已过期，请明确新建会话。",
+  model_incomplete_response: "模型返回的内容不完整，已停止处理该回复。",
+  model_content_filtered: "模型服务过滤了响应，未取得可用答复。", redis_unavailable: "Redis 不可达，任务已停止。",
+  session_missing_or_expired: "会话不存在或已过期，请明确新建会话。",
   session_version_unsupported: "此会话使用旧版协议，请新建会话；历史运行记录仍可查看。",
   session_data_corrupt: "会话数据损坏，已停止，未重建或替换。", session_group_limit: "会话达到交互组上限，请新建会话。",
-  session_byte_limit: "会话达到容量上限，已停止追加。"});
-Object.assign(eventNames, {context_measured: "上下文计量", summary_requested: "请求累计摘要",
-  summary_responded: "收到摘要回复", summary_updated: "累计摘要已保存", summary_failed: "摘要失败并停止",
-  summary_model_error: "摘要模型错误", summary_retry_scheduled: "摘要请求重试"});
-Object.assign(reasons, {summary_model_call_reserve: "模型调用预算不足以生成摘要并保留最终回答，任务已停止。",
+  session_byte_limit: "会话达到容量上限，已停止追加。",
+  summary_model_call_reserve: "模型调用预算不足以生成摘要并保留最终回答，任务已停止。",
   summary_invalid_response: "摘要结构、长度或来源校验失败，覆盖范围未推进。", summary_not_reduced: "摘要未减少输入占用，任务已停止。",
   summary_request_timeout: "摘要请求超时，任务已停止。", summary_input_char_limit: "摘要请求超过字符预算，任务已停止。",
   summary_input_still_exceeded: "摘要后输入仍超过字符预算，任务已停止。",
   summary_input_token_limit: "摘要请求或摘要后输入超过可用 token 窗口，任务已停止。",
-  input_token_limit: "模型输入与输出预留超过可用 token 窗口。", tokenizer_unavailable: "配置的 tokenizer 不可用，任务已停止。"});
-Object.assign(reasons, {
+  input_token_limit: "模型输入与输出预留超过可用 token 窗口。",
+  tokenizer_unavailable: "配置的 tokenizer 不可用，任务已停止。",
   model_profile_changed: "使用中的模型已更改，请打开「模型配置」核对后重新发送。",
-  model_key_required: "请在「模型配置」中为当前服务设置密钥。",
-  credential_store_unavailable: "系统凭据库不可用，请检查模型配置。",
-  session_compacting: "会话正在压缩，请等待完成后再发送。",
-  model_stream_error: "模型服务中断了输出，未执行未完成的工具调用。",
-  model_incomplete_response: "模型返回的内容不完整，已停止处理该回复。",
-  invalid_attachment_form: "附件接收不完整，请重新选择文件。",
-  invalid_attachment_name: "附件名称不可用，请重命名后再选择。",
+  model_key_required: "请在「模型配置」中为当前服务设置密钥。", credential_store_unavailable: "系统凭据库不可用，请检查模型配置。",
+  session_compacting: "会话正在压缩，请等待完成后再发送。", model_stream_error: "模型服务中断了输出，未执行未完成的工具调用。",
+  invalid_attachment_form: "附件接收不完整，请重新选择文件。", invalid_attachment_name: "附件名称不可用，请重命名后再选择。",
   duplicate_input_file: "附件与其他文件或文件夹重名，请移除重复项或重命名。",
   input_file_excluded: "所选文件包含受保护的配置或内部数据，请移除后重试。",
-  input_byte_limit: "输入文件与工作规范合计超出大小限制，请减少附件。",
-  input_file_limit: "输入文件与工作规范合计超出数量限制，请减少附件。",
+  input_byte_limit: "输入文件与工作规范合计超出大小限制，请减少附件。", input_file_limit: "输入文件与工作规范合计超出数量限制，请减少附件。",
   input_files_must_be_explicit_list: "文件数量超出限制，请减少附件。",
-  invalid_input_files: "请检查附件名称及工作文件夹中的文件路径。"
-});
+  invalid_input_files: "请检查附件名称及工作文件夹中的文件路径。", memory_unavailable: "SQLite 长期记忆不可用，任务已停止。",
+  memory_changed_during_run: "本次依赖的长期条目已变化或失效，任务已停止，请核对后发起新任务。",
+  user_wait_timeout: "等待用户回答超过时限，任务已结束。",
+};
+const eventNames = {
+  file_edited: "文件写入差异", verified_file_changed: "受检文件已变化", workspace_prepared: "材料已复制",
+  workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查",
+  verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果",
+  model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载",
+  plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型",
+  model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误",
+  model_retry_scheduled: "请求重试", final_response_requested: "请求最终答复",
+  tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批",
+  approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期",
+  simulated_action_completed: "模拟操作完成", run_finished: "运行结束", network_request: "发送网络请求",
+  network_response: "收到网络响应", network_error: "网络错误", network_retry_scheduled: "网络请求重试",
+  network_operation: "联网工具结束", model_concise_answer_requested: "请求精简收尾",
+  user_question_requested: "等待用户回答", user_answer_received: "已接收回答",
+  user_answer_used: "回答已进入模型请求", user_question_expired: "问题已过期",
+  user_question_cancelled: "问题已取消", tool_batch_rejected: "整批工具已拒绝", session_loaded: "会话已加载",
+  session_group_saved: "会话交互已保存", session_run_finished: "会话运行状态已保存", session_error: "会话存储错误",
+  context_measured: "上下文计量", summary_requested: "请求累计摘要", summary_responded: "收到摘要回复",
+  summary_updated: "累计摘要已保存", summary_failed: "摘要失败并停止", summary_model_error: "摘要模型错误",
+  summary_retry_scheduled: "摘要请求重试", long_term_memory_selected: "已检索长期记忆",
+  long_term_memory_invalidated: "旧记忆依赖已失效", long_term_memory_error: "长期记忆错误",
+};
 function text(id, value) { if ($(id).textContent !== String(value ?? "")) $(id).textContent = value ?? ""; }
 function pretty(value) { return JSON.stringify(value, null, 2); }
 function node(tag, className, content) {
@@ -212,10 +225,6 @@ function controls() {
   $("memory-reset").disabled = memoryBusy;
 }
 
-Object.assign(eventNames, {long_term_memory_selected: "已检索长期记忆",
-  long_term_memory_invalidated: "旧记忆依赖已失效", long_term_memory_error: "长期记忆错误"});
-Object.assign(reasons, {memory_unavailable: "SQLite 长期记忆不可用，任务已停止。",
-  memory_changed_during_run: "本次依赖的长期条目已变化或失效，任务已停止，请核对后发起新任务。"});
 function memoryScope() {
   return {workspace: $("workspace").value, scope: $("memory-scope").value,
     global_authorized: $("memory-scope").value === "global" && $("memory-global-consent").checked};
@@ -801,7 +810,7 @@ function render(value) {
   }
   renderReview(value);
   const metadata = value.metadata || {}, result = value.result, config = metadata.config || {};
-  renderSources(value.network || result?.network, result?.citation_check);
+  renderSources(value.network, result?.citation_check);
   text("status", value.finalizing ? "正在保存结果" : statuses[value.status] || value.status);
   $("status").dataset.status = value.status;
   text("overview-badge", value.finalizing ? "正在保存结果" : value.status === "unverified" ? "未验证" : statuses[value.status] || value.status);
@@ -887,7 +896,8 @@ function render(value) {
       checks: result.checks || [], operations: result.operations || [], artifacts: result.artifacts || [],
       unfinished_steps: result.unfinished_steps || [], unresolved: result.unresolved || [], scope: result.completion_scope, sandbox: value.sandbox,
   } : null;
-  const reportKey = value.run_id + pretty(reportData);
+  const reportText = pretty(reportData);
+  const reportKey = value.run_id + reportText;
   if (reportKey !== lastReportKey) {
     const wasOpen = report.dataset.runId === value.run_id && Boolean(report.firstElementChild?.open);
     report.replaceChildren();
@@ -895,7 +905,7 @@ function render(value) {
     if (reportData) {
       const details = node("details", "context-details");
       details.open = wasOpen;
-      details.append(node("summary", "", "检查证据、操作与未完成事项"), node("pre", "", pretty(reportData)));
+      details.append(node("summary", "", "检查证据、操作与未完成事项"), node("pre", "", reportText));
       report.append(details);
     }
     lastReportKey = reportKey;
@@ -1013,17 +1023,16 @@ function eventHint(event) {
   }
   if (event.type === "model_retry_scheduled") hint = data.delay_seconds + " 秒后重试";
   if (event.type === "model_error") hint = reasons[data.code] || data.code;
-  if (event.type === "context_history_limited") hint = "保留近期交互，省略 " + data.omitted_turns + " 轮旧历史";
   if (event.type === "summary_updated") hint = "版本 " + data.version + " · 覆盖 " + data.from_group_seq + "–" + data.covered_group_seq
     + " 组 · 估算 " + data.input_tokens_before_estimate + " → " + data.input_tokens_after_estimate + " tokens";
   if (event.type === "context_measured") hint = "估算 " + data.input_tokens_estimate + " / 阈值 " + data.threshold_tokens + " tokens";
   if (data.display_truncated) hint = "长详情已截断";
   return clipped(hint);
 }
-function eventDetails(event) {
+function eventDetails(event, hint = eventHint(event)) {
   const details = node("details"); details.dataset.sequence = String(event.sequence);
   const summary = node("summary");
-  const hint = eventHint(event).replace(/^\s{0,3}#{1,6}\s+/gm, "");
+  hint = hint.replace(/^\s{0,3}#{1,6}\s+/gm, "");
   summary.append(node("span", "event-sequence", String(event.sequence)),
     node("span", "event-title", (eventNames[event.type] || event.type) + (hint ? " · " + hint : "")));
   details.append(summary);
@@ -1054,11 +1063,11 @@ function appendBounded(container, child) {
 function appendEvent(event) {
   if (seen.has(event.sequence)) return;
   seen.add(event.sequence);
-  recordToolEvent(event);
   conversation?.event(event);
-  appendBounded($("events"), eventDetails(event));
+  const hint = eventHint(event);
+  appendBounded($("events"), eventDetails(event, hint));
   if (["tool_requested", "tool_responded", "tool_dispatch_blocked"].includes(event.type)) {
-    appendBounded($("tool-events"), eventDetails(event)); $("tools-empty").hidden = true;
+    appendBounded($("tool-events"), eventDetails(event, hint)); $("tools-empty").hidden = true;
   }
   if (["model_requested", "summary_requested"].includes(event.type)) observedCalls++;
   if (event.type === "tool_requested") observedTools++;
@@ -1067,11 +1076,11 @@ function appendEvent(event) {
   if (!displayedLogs) $("logs").replaceChildren();
   let level = event.type === "plan_updated" ? "STEP" : event.type.startsWith("tool_") ? "TOOL" : "INFO";
   if (event.type === "model_error" || event.data.result?.ok === false) level = "ERROR";
-  else if (["context_history_limited", "model_retry_scheduled", "tool_dispatch_blocked", "approval_expired"].includes(event.type)) level = "WARN";
+  else if (["model_retry_scheduled", "tool_dispatch_blocked", "approval_expired"].includes(event.type)) level = "WARN";
   else if (event.type === "run_finished") level = ["failed", "verification_failed", "budget_exceeded"].includes(event.data.status) ? "WARN" : "END";
   const row = node("div", "log-row"); row.dataset.sequence = String(event.sequence);
   const tag = node("span", "log-level", level); tag.dataset.level = level;
-  let logHint = eventHint(event);
+  let logHint = hint;
   if (event.type === "model_responded") logHint = event.data.message?.content ? "收到文本回复 · " + event.data.message.content.length + " 字" : "模型选择工具";
   if (event.type === "model_requested" && event.data.turn) logHint = "第 " + event.data.turn + " 轮交互";
   if (event.type === "plan_updated") logHint = "已保存步骤与完成条件";
@@ -1271,7 +1280,6 @@ async function poll() {
     }
     if (generation !== epoch) return;
     if (!activeStatuses.has(value.status)) {
-      if (value.result?.operations?.some(op => op.turn == null || op.elapsed_ms == null)) renderOperations(value.result);
       conversation?.finish();
       finishedReading = true;
       nextHistory = 0;
@@ -1304,7 +1312,6 @@ function select(run, page = "studio", sessionId = null) {
   text("session-state", "发送首个问题时自动创建会话。");
   $("session-state").title = "";
   finishedReading = false; observedCalls = 0; observedTools = 0;
-  toolEvents.clear();
   $("studio").dataset.mode = run ? "run" : "new";
   $("result-header").hidden = true;
   $("tabs").hidden = !run;

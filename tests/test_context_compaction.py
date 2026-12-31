@@ -10,8 +10,6 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-import redis.asyncio as redis
-
 from harness.arithmetic import ArithmeticTools
 from harness.compaction import empty_summary, parse_summary
 from harness.config import Config
@@ -19,9 +17,9 @@ from harness.contracts import ModelError, ModelReply, ToolResult
 from harness.runner import Runner
 from harness.sessions import PREFIX, SessionError, Sessions
 from harness.tokens import TokenCounter
-from tests.redis_support import ROOT
-from tests.test_compaction import summary_reply
-from tests.test_stage_two import action
+from tests.redis_support import admin_client
+from tests.compaction_support import summary_reply
+from tests.fakes import action
 
 
 class EvidenceTools(ArithmeticTools):
@@ -175,8 +173,7 @@ class CompactionRunnerTests(unittest.IsolatedAsyncioTestCase):
 
     async def session_seed(self):
         sessions = Sessions(self.config)
-        admin = redis.Redis(host="127.0.0.1", port=self.config.redis_port, username="admin",
-            password=(ROOT / ".redis/admin-password").read_text().strip())
+        admin = admin_client(self.config.redis_port)
         identifier = (await sessions.create(os.path.normcase(str(self.workspace.resolve()))))["session_id"]
         async def cleanup():
             await admin.delete(PREFIX + identifier)
@@ -263,8 +260,11 @@ class TokenBudgetTests(unittest.TestCase):
         counter = TokenCounter("o200k_base")
         messages = [{"role": "user", "content": "你好，世界" * 20}]
         schemas = [{"type": "function", "function": {"name": "example", "description": "工具声明"}}]
-        self.assertGreater(counter.count(messages, schemas), counter.count(messages, []))
-        self.assertNotEqual(counter.count(messages, []), len(json.dumps(messages, ensure_ascii=False)))
+        tokens, chars = counter.measure(messages, schemas)
+        plain_tokens, plain_chars = counter.measure(messages, [])
+        self.assertGreater(tokens, plain_tokens)
+        self.assertNotEqual(plain_tokens, plain_chars)
+        self.assertEqual(chars, len(json.dumps({"messages": messages, "tools": schemas}, ensure_ascii=False)))
         for kwargs in ({"auto_compact_token_limit": True}, {"auto_compact_token_limit": 0},
                        {"model_context_window": 0}, {"tokenizer_encoding": ""}, {"max_summary_chars": False}):
             with self.assertRaises(ValueError):
@@ -275,8 +275,7 @@ class RedisSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.config = Config(model="test", base_url="https://test.invalid/v1")
         self.sessions = Sessions(self.config)
-        self.admin = redis.Redis(host="127.0.0.1", port=self.config.redis_port, username="admin",
-            password=(ROOT / ".redis/admin-password").read_text().strip())
+        self.admin = admin_client(self.config.redis_port)
         self.identifier = (await self.sessions.create("project"))["session_id"]
         await self.sessions.begin(self.identifier, "project", "20200101001", "task", "owner", uuid4().hex)
         for seq in range(1, 4):

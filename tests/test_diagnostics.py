@@ -6,8 +6,7 @@ from pathlib import Path
 from harness.config import Config
 from harness.contracts import ModelReply, ToolCall
 from harness.diagnostics import LIVE_CHECK_TASK, check_live_evidence, run_live_check
-from tests.fakes import ToolLoopFake
-from tests.test_runner import ScriptModel
+from tests.fakes import ScriptModel, ToolLoopFake
 
 
 class DiagnosticTests(unittest.IsolatedAsyncioTestCase):

@@ -12,8 +12,7 @@ from unittest.mock import patch
 from harness import cli
 from harness.config import Config
 from harness.contracts import ModelReply
-from tests.fakes import ToolLoopFake
-from tests.test_runner import ScriptModel
+from tests.fakes import ScriptModel, ToolLoopFake
 
 
 class CLITests(unittest.TestCase):

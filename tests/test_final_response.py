@@ -9,8 +9,7 @@ from pathlib import Path
 from harness.config import Config
 from harness.contracts import ModelError, ModelReply, ToolCall
 from harness.runner import Runner
-from tests.test_runner import ScriptModel, SlowModel, call
-from tests.test_stage_two import action, plan
+from tests.fakes import ScriptModel, SlowModel, action, add_call, plan
 
 
 class FinalResponseTests(unittest.IsolatedAsyncioTestCase):
@@ -38,7 +37,7 @@ class FinalResponseTests(unittest.IsolatedAsyncioTestCase):
                     outer.assertTrue(tools)
                 return await super().complete(messages, tools)
 
-        result = await self.run_model(Model(call(), ModelReply(content="The observed result is 105.")))
+        result = await self.run_model(Model(add_call(), ModelReply(content="The observed result is 105.")))
         self.assertEqual(result["status"], "unverified")
         self.assertIn("105", result["answer"])
         self.assertEqual((result["turns"], result["model_calls"], result["tool_calls"]), (2, 2, 1))
@@ -75,7 +74,7 @@ class FinalResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model.requests[-1], model.requests[-2])
 
     async def test_reserved_response_does_not_extend_model_call_budget(self):
-        model = ScriptModel(call(), ModelReply(content="must not be requested"))
+        model = ScriptModel(add_call(), ModelReply(content="must not be requested"))
         result = await self.run_model(model, replace(self.config, max_model_calls=1))
         self.assertEqual(result["reason"], "model_call_limit")
         self.assertEqual(len(model.requests), 1)

@@ -109,13 +109,12 @@ class Runner:
         model_repairs = 0
         concise_recovery = False
         session_history = None
-        group_seq = 0
         checks = config.checks
         memory = Memory(config, self.secrets)
         memory_refs = []
         project = project_scope(str(workspace))
         # 固定本次验收配置，避免外部修改列表影响正在运行的任务。
-        store.write_json("metadata.json", {
+        metadata = {
             "schema_version": 1, "run_id": store.run_id, "started_at": utc_now(),
             "workspace": str(workspace), "task": task[:config.max_input_chars],
             "task_checks": extra,
@@ -124,7 +123,8 @@ class Runner:
             "final_response_policy": "reserve_last_turn",
             "owner_pid": os.getpid(),
             "session_id": session_id,
-        })
+        }
+        store.write_json("metadata.json", metadata)
         store.emit("run_started", provider=config.provider)
 
         def check() -> None:
@@ -170,12 +170,11 @@ class Runner:
 
         async def save_group(group):
             # 先确认整组会话写入，再推进本地组号，避免后续请求引用未提交的交互。
-            nonlocal group_seq
             if sessions:
+                group_seq = len(context.groups) + 1
                 _, duplicate = await controlled(sessions.update(session_id, store.run_id,
-                    messages=store.redact(group), group_seq=group_seq + 1,
+                    messages=store.redact(group), group_seq=group_seq,
                     state=store.redact(context.snapshot())), 3, "session_timeout")
-                group_seq += 1
                 store.emit("session_group_saved", session_id=session_id, group_seq=group_seq,
                            call_ids=[message["tool_call_id"] for message in group[1:]], duplicate=duplicate)
             context.record_group(group)
@@ -191,9 +190,8 @@ class Runner:
                     store.run_id, store.redact(task), session_owner, request_id,
                     previous_run_finished=True, request_signature=request_signature,
                     memory=memory, memory_refs=memory_refs), 3, "session_timeout")
-                group_seq = len(doc["groups"])
                 report.sessions = sessions
-                store.emit("session_loaded", session_id=session_id, group_count=group_seq,
+                store.emit("session_loaded", session_id=session_id, group_count=len(doc["groups"]),
                            recent_groups=config.recent_history_turns)
                 # session.json 供运行复盘使用，续聊所需的上下文从 Redis 读取。
                 store.write_json("session.json", sessions.public(doc))
@@ -214,12 +212,11 @@ class Runner:
             report.workspace = Workspace(workspace, [] if input_files is None else input_files, store,
                                          verification_scripts=verification_scripts(checks), uploads=uploads)
             workspace = report.workspace.root
-            metadata = json.loads((store.directory / "metadata.json").read_text(encoding="utf-8"))
             if uploads:
                 metadata["uploaded_files"] = list(uploads)
                 uploads.clear()
             metadata.update(input_files=list(report.workspace.manifest["inputs"]), execution_workspace=str(workspace),
-                            history_groups=group_seq)
+                            history_groups=len(session_history["groups"]) if session_history else 0)
             store.write_json("metadata.json", metadata)
             sandbox = Sandbox(store, workspace, report.workspace.rules, verifiers=report.workspace.verifiers)
             store.emit("workspace_selected", source_workspace=str(report.source_workspace), workspace=str(workspace))
@@ -258,7 +255,7 @@ class Runner:
                 check()
                 dispatcher.turn = turn
                 messages, schemas, input_tokens, final_response_only = await model_input.prepare(
-                    turn, concise_recovery, run_tools, group_seq)
+                    turn, concise_recovery, run_tools)
                 try:
                     reply = await calls.request(messages, schemas, turn=turn, input_tokens=input_tokens,
                                                 final=final_response_only)
@@ -343,7 +340,7 @@ class Runner:
                     context.notices.append(repair_notice(report.checks))
                     continue
                 if sessions:
-                    if group_seq >= config.max_session_groups:
+                    if len(context.groups) >= config.max_session_groups:
                         raise SessionError("session_group_limit")
                     # 先把整批调用登记为结果未知。中断时保留未决记录，后续运行不能据此重放工具。
                     await controlled(sessions.update(session_id, store.run_id,

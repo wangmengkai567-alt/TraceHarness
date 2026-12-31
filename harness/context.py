@@ -138,11 +138,6 @@ class TaskContext:
         self.groups.append({"group_seq": len(self.groups) + 1, "run_id": self.store.run_id,
                             "task": self.task, "messages": copy.deepcopy(messages)})
 
-    def compressible_groups(self, recent_turns):
-        # 组号从 1 开始，已覆盖的组数恰好是下一组的切片起点。末尾保留的组不参与本次摘要。
-        end = max(self.summary["covered_group_seq"], len(self.groups) - recent_turns)
-        return self.groups[self.summary["covered_group_seq"]:end]
-
     def assemble(self, summary=None) -> list[dict]:
         # 可用候选摘要试算请求大小。提交前仍以 self.summary 为准，失败时保留原有覆盖范围。
         summary = self.summary if summary is None else summary

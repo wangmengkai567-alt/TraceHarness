@@ -4,6 +4,11 @@ import json
 from harness.contracts import ModelReply, ToolCall, ToolResult
 
 
+def summary_reply(covered=1, text="Only report.py may change.", sources=None):
+    return ModelReply(content=json.dumps({"covered_group_seq": covered,
+        "items": [{"kind": "constraint", "text": text, "sources": sources or [1]}]}))
+
+
 def group(seq, task, messages=None, padding=0):
     return {"group_seq": seq, "run_id": "20261108001", "task": task,
             "messages": messages or [ModelReply(content="已记录。" + "归档过程数据，无需保留。" * padding).message()]}

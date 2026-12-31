@@ -1,6 +1,5 @@
-from tests.workspace_support import test_inputs
-from tests.redis_support import ROOT
-"""Start/stop only acceptance-owned processes and verify the listener is released."""
+"""HTTP clients and test-owned server lifecycle checks."""
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -13,8 +12,21 @@ from uuid import uuid4
 
 import httpx
 
+from harness.processes import process_alive
+from tests.redis_support import ROOT
+from tests.workspace_support import test_inputs
+
 
 ACTIVE = {"running", "verifying", "awaiting_approval", "awaiting_user", "cancelling"}
+
+
+@asynccontextmanager
+async def web_client(app):
+    origin = "http://127.0.0.1:8765"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+        session = (await client.get("/api/session")).raise_for_status().json()
+        client.headers.update({"X-Harness-Token": session["token"], "Origin": origin})
+        yield client
 
 
 def write_json(path, value):
@@ -114,10 +126,12 @@ class AcceptanceServer:
         finally:
             if self.client:
                 self.client.close()
+        if self.process.poll() is None or process_alive(self.process.pid):
+            raise AssertionError(f"Test server {self.process.pid} did not exit")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", self.port))
         self.cleanup = {"pid": self.process.pid, "exit_code": self.process.returncode,
-                        "process_exited": self.process.poll() is not None, "port": self.port,
+                        "process_exited": True, "port": self.port,
                         "port_released": True, "hard_stop": forced}
         write_json(self.control / "cleanup.json", self.cleanup)
 

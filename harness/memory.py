@@ -235,21 +235,19 @@ class Memory:
     def filter_history(self, history, project):
         """Keep raw Redis evidence; hide runs with stale direct or inherited dependencies."""
         view = copy.deepcopy(history)
-        stale = [run_id for run_id, refs in view["memory_dependencies"].items() if not self.current(refs, project)]
+        stale = {run_id for run_id, refs in view["memory_dependencies"].items() if not self.current(refs, project)}
+        newly_stale = stale.difference(view["memory_invalidated_runs"])
         # 保留原组号，用占位消息替换失效运行的内容，避免打乱摘要覆盖范围。
-        first = next((group["group_seq"] for group in view["groups"] if group["run_id"] in stale), None)
-        if first is not None:
-            for group in view["groups"]:
-                if group["run_id"] not in stale:
-                    continue
+        affected = [group for group in view["groups"] if group["run_id"] in stale]
+        if affected:
+            for group in affected:
                 group["task"] = "Historical input invalidated after a saved-memory change."
                 group["messages"] = [{"role": "assistant", "content": "Historical derived content withheld; never replay operations."}]
                 group["call_ids"] = []
-            if set(stale) - set(view["memory_invalidated_runs"]):
+            if newly_stale:
                 view["state"] = None
             if view["last_run"] and view["last_run"]["run_id"] in stale:
                 view["last_run"]["task"] = "Historical task withheld after memory invalidation."
-        newly_stale = set(stale) - set(view["memory_invalidated_runs"])
         for run_id in stale:
             del view["memory_dependencies"][run_id]
         return view, sorted(newly_stale)

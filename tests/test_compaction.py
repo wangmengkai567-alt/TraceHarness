@@ -1,16 +1,10 @@
 import copy
-import json
 import unittest
 
 from harness.compaction import empty_summary, parse_summary, summary_items, validate_summary
 from harness.contracts import ModelError, ModelReply
-from tests.compaction_support import batches
+from tests.compaction_support import batches, summary_reply
 from harness.sessions import validate_group
-
-
-def summary_reply(covered=1, text="Only report.py may change.", sources=None):
-    return ModelReply(content=json.dumps({"covered_group_seq": covered,
-        "items": [{"kind": "constraint", "text": text, "sources": sources or [1]}]}))
 
 
 class SummaryContractTests(unittest.TestCase):

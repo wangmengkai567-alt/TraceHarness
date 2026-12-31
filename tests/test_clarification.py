@@ -7,15 +7,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-import httpx
-
 from harness.config import Config
 from harness.contracts import ModelReply, ToolCall
 from harness.runner import Runner
 from harness.web import APIError, RunManager, create_app
-from tests.test_runner import ScriptModel, SlowModel
-from tests.test_stage_two import action, plan
 from tests.redis_support import session_body
+from tests.fakes import ScriptModel, SlowModel, action, plan
+from tests.stage_six_support import web_client
 
 
 def question(identifier="question"):
@@ -32,14 +30,10 @@ class ClarificationTests(unittest.IsolatedAsyncioTestCase):
                              runs_dir=str(self.root / "runs"), max_turns=8)
         self.model = ScriptModel(question(), ModelReply(content="done"))
         self.manager = RunManager(self.config, lambda: self.model)
-        self.app = create_app(self.manager, 8765)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1:8765")
-        token = (await self.client.get("/api/session")).json()["token"]
-        self.client.headers.update({"X-Harness-Token": token, "Origin": "http://127.0.0.1:8765"})
+        self.client = await self.enterAsyncContext(web_client(create_app(self.manager)))
 
     async def asyncTearDown(self):
         await self.manager.shutdown()
-        await self.client.aclose()
         self.tmp.cleanup()
 
     async def start(self):

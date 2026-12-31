@@ -1,6 +1,5 @@
 from tests.workspace_support import test_inputs
 import asyncio
-import copy
 import json
 import tempfile
 import unittest
@@ -14,33 +13,7 @@ from harness.config import Config
 from harness.contracts import ModelError, ModelReply, ToolCall, ToolResult
 from harness.runner import Runner
 from harness.tool_results import bound_result
-from tests.fakes import TOOL_LOOP_TASK, ToolLoopFake
-
-
-class ScriptModel:
-    def __init__(self, *steps):
-        self.steps = list(steps)
-        self.requests = []
-
-    async def complete(self, messages, tools):
-        self.requests.append(copy.deepcopy(messages))
-        step = self.steps.pop(0)
-        if isinstance(step, Exception):
-            raise step
-        return step
-
-
-class SlowModel:
-    def __init__(self):
-        self.entered = asyncio.Event()
-        self.stopped = asyncio.Event()
-
-    async def complete(self, messages, tools):
-        self.entered.set()
-        try:
-            await asyncio.sleep(10)
-        finally:
-            self.stopped.set()
+from tests.fakes import TOOL_LOOP_TASK, ScriptModel, SlowModel, ToolLoopFake, add_call
 
 
 class SlowTools(ArithmeticTools):
@@ -51,10 +24,6 @@ class SlowTools(ArithmeticTools):
 class LargeTools(ArithmeticTools):
     async def execute(self, call):
         return ToolResult(True, data="a" * 20000)
-
-
-def call(arguments='{"a":47,"b":58}', id="lookup", name="add_integers"):
-    return ModelReply(tool_calls=(ToolCall(id, name, arguments),), finish_reason="tool_calls")
 
 
 class RunnerTests(unittest.IsolatedAsyncioTestCase):
@@ -93,7 +62,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                     .read_text(encoding="utf-8")), result)
 
     async def test_invalid_arguments_are_returned_to_model(self):
-        model = ScriptModel(call('{"a":"bad","b":3}'), ModelReply(content="参数无效，已停止。"))
+        model = ScriptModel(add_call("bad", 3), ModelReply(content="参数无效，已停止。"))
         result = await self.run_model(model)
         feedback = json.loads(model.requests[1][-1]["content"])
         self.assertFalse(feedback["ok"])
@@ -109,7 +78,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                                                        '{"a":true,"b":3}'))).ok)
 
     async def test_transient_retry_does_not_reexecute_tools(self):
-        model = ScriptModel(call(), ModelError("temporary", retryable=True), ModelReply(content="done"))
+        model = ScriptModel(add_call(), ModelError("temporary", retryable=True), ModelReply(content="done"))
         result = await self.run_model(model)
         self.assertEqual((result["model_calls"], result["tool_calls"]), (3, 1))
         self.assertEqual(result["status"], "unverified")
@@ -198,7 +167,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["model_calls"], 1)
 
     async def test_tool_timeout_is_feedback(self):
-        model = ScriptModel(call(), ModelReply(content="tool timed out"))
+        model = ScriptModel(add_call(), ModelReply(content="tool timed out"))
         result = await self.run_model(model, tools=SlowTools(),
                                       config=replace(self.config, tool_timeout_seconds=0.05))
         self.assertEqual(json.loads(model.requests[1][-1]["content"])["error"], "tool_timeout")
@@ -214,7 +183,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason"], "model_output_limit")
 
     async def test_large_tool_output_bounded(self):
-        model = ScriptModel(call(), ModelReply(content="done"))
+        model = ScriptModel(add_call(), ModelReply(content="done"))
         result = await self.run_model(model, tools=LargeTools())
         wire = model.requests[1][-1]["content"]
         self.assertLessEqual(len(wire), self.config.max_output_chars)
@@ -224,7 +193,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(json.dumps(escaped.wire(), ensure_ascii=False)), 128)
 
     async def test_duplicate_calls_are_not_executed(self):
-        model = ScriptModel(call(), call())
+        model = ScriptModel(add_call(), add_call())
         result = await self.run_model(model, config=replace(self.config, max_model_repairs=0))
         self.assertEqual(result["reason"], "duplicate_tool_call_id")
         self.assertEqual(result["tool_calls"], 1)
@@ -249,7 +218,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, path.read_text(encoding="utf-8"))
 
     async def test_usage_accumulates(self):
-        model = ScriptModel(call(), ModelReply(content="done", usage={"total_tokens": 5}))
+        model = ScriptModel(add_call(), ModelReply(content="done", usage={"total_tokens": 5}))
         result = await self.run_model(model)
         self.assertEqual(result["usage"], {"total_tokens": 5})
 

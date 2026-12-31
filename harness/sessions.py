@@ -279,10 +279,9 @@ class Sessions:
         if last and (last["pending"] or last["status"] == "interrupted"):
             doc["interruptions"].append({"run_id": last["run_id"], "status": last["status"],
                 "pending": last["pending"], "note": "Incomplete interaction; outcomes unknown. Never replay or infer success."})
-        history = copy.deepcopy(doc)
         # 只在模型可见的历史中替换依赖失效记忆的内容，保留原始交互供审计。
         if memory is not None:
-            history, invalidated = memory.filter_history(history, project)
+            history, invalidated = memory.filter_history(doc, project)
             refs = memory.dependencies(memory_refs, history)
             doc["memory_dependencies"][run_id] = refs
             if invalidated:
@@ -290,6 +289,8 @@ class Sessions:
                 doc["summary"] = history["summary"] = empty_summary()
                 doc["state"] = None
                 doc["memory_invalidated_runs"] = sorted(set(doc["memory_invalidated_runs"]) | set(invalidated))
+        else:
+            history = copy.deepcopy(doc)
         doc["requests"][request_id] = {"run_id": run_id, "signature": request_signature or digest(task.encode("utf-8"))}
         doc["last_run"] = {"run_id": run_id, "owner": owner, "task": task, "status": "running", "started_at": utc_now(), "pending": []}
         doc = await self.write(raw, doc)

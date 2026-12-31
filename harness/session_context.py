@@ -4,7 +4,6 @@ import asyncio
 from .compaction import parse_summary, summary_prompt, validate_summary
 from .context import history_messages
 from .contracts import ModelError
-from .model_input import request_chars
 from .sessions import SessionError
 from .store import redact_text
 from .tokens import TokenCounter
@@ -20,14 +19,14 @@ class SessionContext:
         self.previous = doc["summary"]
         groups = self.doc["groups"]
         start = self.previous["covered_group_seq"]
-        self.eligible = groups[start:max(start, len(groups) - config.recent_history_turns)]
+        self.eligible = groups[start:-config.recent_history_turns]
         self.before = self.measure(self.previous)
 
     def measure(self, summary):
         messages, _ = history_messages(self.doc["groups"], summary)
         if not messages:
             return 0, 0
-        return self.counter.count(messages, []), request_chars(messages, [])
+        return self.counter.measure(messages, [])
 
     def info(self):
         last = self.doc["last_run"]
@@ -39,7 +38,7 @@ class SessionContext:
     def check_size(self, tokens, chars):
         if chars > self.config.max_input_chars:
             raise ModelError("summary_input_char_limit")
-        if tokens + self.config.max_completion_tokens > self.config.model_context_window * 95 // 100:
+        if tokens > self.config.input_token_budget:
             raise ModelError("summary_input_token_limit")
 
     async def compress(self, model, secrets, sessions, memory):
@@ -49,7 +48,7 @@ class SessionContext:
             raise SessionError("session_nothing_to_compact")
         config = self.config
         prompt = summary_prompt(self.previous, self.eligible, config.max_summary_chars)
-        self.check_size(self.counter.count(prompt, []), request_chars(prompt, []))
+        self.check_size(*self.counter.measure(prompt, []))
         async with asyncio.timeout(config.request_timeout_seconds):
             reply = await model.complete(prompt, [])
         candidate = parse_summary(reply, self.previous, self.eligible[-1]["group_seq"], config.max_summary_chars)

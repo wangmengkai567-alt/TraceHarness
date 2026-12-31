@@ -11,16 +11,7 @@ from harness.config import Config
 from harness.contracts import ModelReply, ToolCall
 from harness.files import FileTools, digest
 from harness.runner import Runner
-from tests.test_runner import ScriptModel
-
-
-def action(name, args, id):
-    return ModelReply(tool_calls=(ToolCall(str(id), name, json.dumps(args)),), finish_reason="tool_calls")
-
-
-def plan(status="in_progress"):
-    return {"steps": [{"id": "summary", "goal": "Write sourced summary", "status": status,
-                       "completion_condition": "summary.txt contains source and 42"}], "reason": "advance"}
+from tests.fakes import ScriptModel, action, plan
 
 
 class StageTwoTests(unittest.IsolatedAsyncioTestCase):

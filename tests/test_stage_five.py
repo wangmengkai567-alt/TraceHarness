@@ -1,5 +1,5 @@
 from tests.redis_support import session_body
-from tests.workspace_support import test_inputs
+from tests.workspace_support import command, test_inputs
 import asyncio
 import json
 import os
@@ -12,15 +12,14 @@ from unittest.mock import patch
 import httpx
 
 from harness.config import Config
-from harness.contracts import ModelError, ModelReply, ToolCall, ToolResult
+from harness.contracts import ModelError, ModelReply, ToolCall
 from harness.files import FileTools, digest
 from harness.models import OpenAICompatibleModel
 from harness.processes import process_alive
 from harness.runner import Runner
 from harness.web import RunManager, create_app
-from tests.test_runner import ScriptModel
-from tests.test_stage_two import action, plan
-from tests.test_stage_four import command
+from tests.fakes import ScriptModel, action, plan
+from tests.stage_six_support import web_client
 
 
 class StageFiveTests(unittest.IsolatedAsyncioTestCase):
@@ -192,7 +191,6 @@ class StageFiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_owner_probe_does_not_terminate_process(self):
         self.assertTrue(process_alive(os.getpid()))
-        self.assertTrue(process_alive(os.getpid()))
 
     async def test_check_configuration_validation(self):
         invalid = [[{**self.file_check, "path": "../outside"}], [self.file_check, self.file_check],
@@ -212,9 +210,7 @@ class StageFiveTests(unittest.IsolatedAsyncioTestCase):
         app = create_app(manager)
         approvals = []
         try:
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as client:
-                session = (await client.get("/api/session")).json()
-                client.headers.update({"X-Harness-Token": session["token"], "Origin": "http://127.0.0.1:8765"})
+            async with web_client(app) as client:
                 run_id = (await client.post("/api/runs", json=await session_body(manager, self.workspace, task="check", input_files=test_inputs(self.workspace)))).json()["run_id"]
                 async with asyncio.timeout(90):
                     while not manager.active.job.done():

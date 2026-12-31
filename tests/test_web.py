@@ -13,9 +13,9 @@ from harness.contracts import ModelReply, ToolCall
 from harness.store import RunStore
 from harness.arithmetic import ArithmeticTools
 from harness.web import DETAIL_LIMIT, MAX_BODY, PAGE_SIZE, RunManager, create_app
-from tests.test_runner import ScriptModel, SlowModel
-from tests.test_stage_two import action, plan
 from tests.redis_support import session_body
+from tests.fakes import ScriptModel, SlowModel, action, plan
+from tests.stage_six_support import web_client
 
 
 class WebTests(unittest.IsolatedAsyncioTestCase):
@@ -28,20 +28,19 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
                              runs_dir=str(self.root / "runs"))
         self.model = ScriptModel(ModelReply(content="done"))
         self.manager = RunManager(self.config, lambda: self.model, ("fake-secret",), approval_timeout=10)
-        self.app = create_app(self.manager, 8765)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://127.0.0.1:8765")
-        token = (await self.client.get("/api/session")).json()["token"]
-        self.client.headers.update({"X-Harness-Token": token, "Origin": "http://127.0.0.1:8765"})
+        self.app = create_app(self.manager)
+        self.client = await self.enterAsyncContext(web_client(self.app))
 
     async def asyncTearDown(self):
         await self.manager.shutdown()
-        await self.client.aclose()
         self.tmp.cleanup()
 
     async def start(self, mode="model", task="task"):
-        body = {"task": task, "workspace": str(self.workspace), "input_files": test_inputs(self.workspace), "mode": mode}
+        body = {"task": task, "input_files": test_inputs(self.workspace), "mode": mode}
         if mode == "model":
-            body = await session_body(self.manager, self.workspace, **{k: v for k, v in body.items() if k != "workspace"})
+            body = await session_body(self.manager, self.workspace, **body)
+        else:
+            body["workspace"] = str(self.workspace)
         response = await self.client.post("/api/runs", json=body)
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["run_id"]
@@ -75,6 +74,10 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["state"]["plan"][0]["status"], "completed")
         self.assertEqual(first["artifacts"][0]["path"], "summary.txt")
         self.assertFalse(first["checks"]["verified"])
+        self.assertNotIn("evidence", first["checks"])
+        operations = first["result"]["operations"]
+        self.assertEqual([op["turn"] for op in operations], [1, 2, 3, 4])
+        self.assertTrue(all(op["elapsed_ms"] >= 0 for op in operations))
         self.assertEqual(first["result"]["answer"], "done")
         for _ in range(2):
             self.assertEqual((await self.client.get("/")).status_code, 200)

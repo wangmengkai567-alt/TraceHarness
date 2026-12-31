@@ -259,6 +259,11 @@ assert.match(element("review").textContent, /第 1 次 · 通过/);
 assert.match(element("review").textContent, /5 \/ 5/);
 assert.match(element("attention").textContent, /update_plan/);
 assert.match(element("attention").textContent, /1 步未标记完成/);
+context.renderOperations({operations: [{name: "read_file", ok: true, turn: 2, elapsed_ms: 0},
+  {name: "write_file", ok: true}]});
+const operationRows = descendants(element("operation-report")).filter(el => el.tagName === "tr");
+assert.match(operationRows[1].textContent, /第 2 轮.*0 ms/);
+assert.match(operationRows[2].textContent, /^未记录.*未记录$/);
 assert.equal(context.tokenText({...realExample, usage_coverage: {total_tokens: 4}}), "部分已知");
 assert.equal(context.tokenText({}), "—");
 assert.equal(context.tokenText({model_calls: 1, usage: {total_tokens: 0}, usage_coverage: {total_tokens: 1}}), "0");

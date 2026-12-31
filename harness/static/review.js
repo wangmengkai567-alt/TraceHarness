@@ -23,43 +23,13 @@ const toolLabels = {
 const toolErrors = {
   ...checkReasons, plan_required: "需先制定计划", invalid_search_arguments: "搜索参数有误",
   shell_command_failed: "命令执行失败", tool_timeout: "工具超时", network_timeout: "网络超时",
-  unknown_tool: "工具不存在", tool_execution_error: "工具执行出错", file_not_found: "文件不存在",
+  unknown_tool: "工具不存在", tool_execution_error: "工具执行出错",
   invalid_state_arguments: "状态更新参数有误", invalid_json_arguments: "参数不是有效的 JSON",
   invalid_integer_arguments: "整数参数有误", invalid_question_arguments: "提问参数有误",
   arguments_must_be_object: "参数应为对象", file_access_error: "无法访问文件",
   approval_previously_rejected: "此前已拒绝审批", side_effect_uncertain_read_required: "需先读取文件确认结果",
-  invalid_arguments: "参数有误", invalid_plan: "计划格式有误", invalid_path: "文件路径有误",
+  invalid_path: "文件路径有误",
 };
-
-// 事件间隔包含日志写入等开销，与执行器记录的耗时分开显示。
-const toolEvents = new Map();
-function recordToolEvent({type, data, timestamp}) {
-  if (type === "model_responded") {
-    const calls = data.message?.tool_calls;
-    if (!Array.isArray(calls)) return;
-    for (const call of calls) {
-      if (!call?.id) continue;
-      toolEvents.set(call.id, toolEvents.has(call.id) ? null : {turn: data.turn, name: call.function?.name});
-    }
-    return;
-  }
-  const id = data.call_id;
-  if (!id || !["tool_requested", "tool_responded"].includes(type)) return;
-  const entry = toolEvents.get(id);
-  if (entry === null) return;
-  if (entry && (entry.name !== data.name || (type === "tool_requested" && entry.start != null))) {
-    toolEvents.set(id, null);
-    return;
-  }
-  // ISO 时间戳保留到微秒，先计算差值再取整，避免两端各截一次。
-  const fraction = typeof timestamp === "string" && timestamp.match(/\.\d{3}(\d+)/);
-  const at = Date.parse(timestamp) + (fraction ? Number("0." + fraction[1]) : 0);
-  if (type === "tool_requested") {
-    toolEvents.set(id, {...entry, name: data.name, start: at});
-  } else if (entry && at >= entry.start) {
-    entry.interval = Math.round(at - entry.start);
-  }
-}
 
 function resultLabel(row) {
   const state = row.ok == null ? "unknown" : row.ok ? "ok" : "failed";
@@ -71,14 +41,7 @@ function resultLabel(row) {
 
 function renderOperations(result) {
   const panel = $("operation-report");
-  const rows = result.operations.map(op => {
-    const event = toolEvents.get(op.call_id);
-    const match = event?.name === op.name ? event : null;
-    return {...op, turn: op.turn ?? match?.turn, interval: match?.interval};
-  });
-  const showTurn = rows.some(row => row.turn != null);
-  const measured = rows.some(row => row.elapsed_ms != null);
-  const intervals = !measured && rows.some(row => row.interval != null);
+  const rows = result.operations;
   const title = node("div", "section-heading report-heading");
   const counts = node("div", "result-counts");
   const passed = rows.filter(row => row.ok === true).length;
@@ -87,27 +50,16 @@ function renderOperations(result) {
   if (failed) counts.append(node("span", "failed", failed + " 次失败"));
   if (passed + failed < rows.length) counts.append(node("span", "unknown", (rows.length - passed - failed) + " 次结果未知"));
   title.append(node("h3", "", "工具执行"), counts);
-  const headings = ["工具", "结果"];
-  if (showTurn) headings.unshift("轮次");
-  if (measured || intervals) headings.push(measured ? "执行耗时" : "事件间隔");
-  const table = reportTable(headings, rows.map(row => {
+  const table = reportTable(["轮次", "工具", "结果", "执行耗时"], rows.map(row => {
     const name = node("div", "tool-name");
     name.append(node("strong", "", toolLabels[row.name] || row.name));
     if (toolLabels[row.name]) name.append(node("code", "", row.name));
-    const cells = [name, resultLabel(row)];
-    if (showTurn) {
-      const phase = row.purpose === "verification" ? "验收" : "未记录";
-      cells.unshift(row.turn == null ? phase : "第 " + row.turn + " 轮");
-    }
-    const ms = measured ? row.elapsed_ms : row.interval;
-    if (measured || intervals) cells.push(ms == null ? null : ms.toLocaleString("zh-CN") + " ms");
-    return cells;
+    return [row.turn == null ? null : "第 " + row.turn + " 轮", name, resultLabel(row),
+      row.elapsed_ms == null ? null : row.elapsed_ms.toLocaleString("zh-CN") + " ms"];
   }));
   table.className = "table-scroll operation-table";
-  if (measured || intervals) table.dataset.timing = measured ? "执行耗时" : "事件间隔";
   panel.replaceChildren(title, table);
-  if (intervals) panel.append(node("p", "muted", "本次未记录执行耗时。事件间隔按工具请求和返回的日志时间计算，包含日志写入等开销。"));
-  if (measured && rows.some(row => ["run_command", "ask_user"].includes(row.name))) {
+  if (rows.some(row => row.elapsed_ms != null && ["run_command", "ask_user"].includes(row.name))) {
     panel.append(node("p", "muted", "执行耗时包含等待审批或用户回答的时间。"));
   }
   if (result.tool_calls > rows.length) panel.append(node("p", "muted", "工具调用次数包含占用预算但未进入执行明细的请求。"));

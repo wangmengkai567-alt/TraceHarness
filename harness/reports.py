@@ -46,39 +46,31 @@ def _summary(folder: Path, metadata_stamp, result_stamp):
             "model": meta.get("config", {}).get("model"), "mode": meta.get("mode")}
 
 
-def recent_runs(root: Path, limit=100):
-    candidates = []
-    for path in root.iterdir():
-        if RUN_ID.fullmatch(path.name):
-            try:
-                candidates.append((path.stat().st_mtime_ns, path.name))
-            except OSError:
-                continue
+def recent_runs(root: Path):
     rows = []
-    for _, name in sorted(candidates, reverse=True):
+    for path in root.iterdir():
         try:
-            folder = run_folder(root, name)
+            folder = run_folder(root, path.name)
             rows.append(_summary(folder, _stamp(folder / "metadata.json"), _stamp(folder / "result.json")))
         except (OSError, ValueError, TypeError, AttributeError):
             continue
-        if limit is not None and len(rows) == limit:
-            break
-    return rows
+    return sorted(rows, key=lambda row: (row["started_at"] or "", row["run_id"]), reverse=True)
 
 
 def conversation_turns(root: Path, identifier: str):
     """从运行记录还原可见问答。Redis 的摘要及过期时间只影响模型续接。"""
     turns = []
-    for row in recent_runs(root, limit=None):
+    for row in reversed(recent_runs(root)):
         if row["session_id"] != identifier:
             continue
         folder = run_folder(root, row["run_id"])
         meta = read_json(folder / "metadata.json")
         result = read_json(folder / "result.json", {})
-        turns.append({**row, "task": meta["task"], "uploaded_files": meta.get("uploaded_files", []),
+        turns.append({"run_id": row["run_id"], "status": row["status"], "model": row["model"],
+                      "started_at": row["started_at"], "task": meta["task"], "uploaded_files": meta.get("uploaded_files", []),
                       "answer": result.get("answer"), "reason": result.get("reason"),
                       "tool_calls": result.get("tool_calls"), "files": len(result.get("artifacts", []))})
-    return sorted(turns, key=lambda row: (row["started_at"] or "", row["run_id"]))
+    return turns
 
 
 def _report(folder):

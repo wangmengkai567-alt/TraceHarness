@@ -11,8 +11,7 @@ import uvicorn
 from harness.config import load_config
 from harness.contracts import ModelError, ModelReply
 from harness.web import RunManager, create_app
-from tests.test_runner import ScriptModel, SlowModel
-from tests.test_stage_two import action
+from tests.fakes import ScriptModel, SlowModel, action
 
 
 def fixture(scenario):

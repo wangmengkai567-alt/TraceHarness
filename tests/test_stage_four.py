@@ -1,13 +1,9 @@
 from tests.redis_support import session_body
-from tests.workspace_support import test_inputs, run_copy
+from tests.workspace_support import command, run_copy, test_inputs
 from harness.sandbox import Sandbox
 from harness.store import RunStore
 import asyncio
-import ctypes
 import json
-import os
-import shlex
-import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -19,40 +15,11 @@ from harness.contracts import ModelReply, ToolCall
 from harness.processes import TerminationUnconfirmed
 from harness.shell import ShellTools
 from harness.web import APIError, RunManager
-from tests.test_runner import ScriptModel
-
-
-def command(script):
-    return "python " + shlex.quote(script)
+from tests.fakes import ScriptModel, action
 
 
 def shell_call(identifier, script="work.py", timeout=5):
-    return ModelReply(tool_calls=(ToolCall(identifier, "run_command", json.dumps({
-        "command": command(script), "timeout_seconds": timeout})),), finish_reason="tool_calls")
-
-
-def alive(pid):
-    if os.name == "nt":
-        from ctypes import wintypes as w
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
-        k.GetExitCodeProcess.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
-        k.CloseHandle.argtypes = [w.HANDLE]
-        handle = k.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
-        try:
-            code = w.DWORD()
-            if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            return code.value == 259
-        finally:
-            k.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
+    return action("run_command", {"command": command(script), "timeout_seconds": timeout}, identifier)
 
 
 class StageFourTests(unittest.IsolatedAsyncioTestCase):
@@ -153,10 +120,7 @@ class StageFourTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exit_code_output_and_bounded_drain(self):
         self.write("fail.py", "import sys\nprint('x'*1000000)\nprint('error', file=sys.stderr)\nsys.exit(7)\n")
-        cmd = command("fail.py")
-        reply = ModelReply(tool_calls=(ToolCall("one", "run_command", json.dumps({
-            "command": cmd, "timeout_seconds": 5})),), finish_reason="tool_calls")
-        run_id, _ = await self.start(reply)
+        run_id, _ = await self.start(shell_call("one", "fail.py"))
         await self.decide(run_id, await self.pending())
         await self.finish()
         result = next(e["data"]["result"] for e in self.events() if e["type"] == "tool_responded")

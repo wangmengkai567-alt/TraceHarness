@@ -66,6 +66,7 @@ def input_names(source, names, *, uploads=None):
                 or any(c in name for c in '<>"|?*')):
             raise FileError("invalid_attachment_name")
     result = []
+    seen = set()
     total = 0
     for name in names:
         name = relative_name(name)
@@ -73,8 +74,9 @@ def input_names(source, names, *, uploads=None):
             name = "AGENTS.md"
         if any(p.casefold() in EXCLUDED or p.casefold().startswith(".env") for p in name.split("/")):
             raise FileError("input_file_excluded")
-        if name in result or any(n.casefold() == name.casefold() for n in result):
+        if name.casefold() in seen:
             raise FileError("duplicate_input_file")
+        seen.add(name.casefold())
         result.append(name)
     if (source / "AGENTS.md").exists() or (source / "AGENTS.md").is_symlink():
         if "AGENTS.md" not in result:
@@ -102,7 +104,6 @@ class Workspace:
     # 工作副本与原目录隔离。普通输入的指纹用于比对产物，验收脚本的指纹单独用于执行前复核。
     def __init__(self, source, names, store, *, verification_scripts=(), uploads=None):
         self.store = store
-        self.source = source
         self.root = store.directory / "workspace"
         self.root.mkdir()
         self.baseline = {}

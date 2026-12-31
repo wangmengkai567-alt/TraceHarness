@@ -1,5 +1,10 @@
 """Explicit input lists for fixtures and access to their independent run copies."""
+import shlex
 from pathlib import Path
+
+
+def command(script):
+    return "python " + shlex.quote(script)
 
 
 def test_inputs(source):

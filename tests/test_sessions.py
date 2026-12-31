@@ -9,7 +9,6 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-import httpx
 import redis.asyncio as redis
 
 from harness.config import Config
@@ -18,17 +17,16 @@ from harness.sessions import PREFIX, SessionError, Sessions
 from harness.web import RunManager, create_app
 from harness.workspace import input_names
 from harness.files import FileError
-from tests.redis_support import ROOT
-from tests.test_runner import ScriptModel
-from tests.test_stage_two import action, plan
+from tests.redis_support import admin_client, isolated_redis
+from tests.fakes import ScriptModel, action, plan
+from tests.stage_six_support import web_client
 
 
 class SessionDataTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.config = Config(model="test", base_url="https://test.invalid/v1")
         self.sessions = Sessions(self.config)
-        self.admin = redis.Redis(host="127.0.0.1", port=self.config.redis_port, username="admin",
-            password=(ROOT / ".redis/admin-password").read_text().strip())
+        self.admin = admin_client(self.config.redis_port)
         self.owned = []
 
     async def asyncTearDown(self):
@@ -176,15 +174,23 @@ class SessionDataTests(unittest.IsolatedAsyncioTestCase):
                 input_names(secrets, ["admin-password"])
 
     async def test_noeviction_rejects_writes_and_keeps_unexpired_session(self):
-        identifier = await self.create()
-        raw = await self.admin.get(PREFIX + identifier)
-        try:
-            await self.admin.config_set("maxmemory", 1)
-            with self.assertRaisesRegex(SessionError, "redis_capacity_exceeded"):
-                await self.sessions.create("another project")
-            self.assertEqual(await self.admin.get(PREFIX + identifier), raw)
-        finally:
-            await self.admin.config_set("maxmemory", 268435456)
+        port = self.enterContext(isolated_redis())
+        sessions = Sessions(replace(self.config, redis_port=port))
+        self.addAsyncCleanup(sessions.close)
+        admin = await self.enterAsyncContext(admin_client(port))
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    await admin.ping()
+                    break
+                except redis.ConnectionError:
+                    await asyncio.sleep(.1)
+        identifier = (await sessions.create("project"))["session_id"]
+        raw = await admin.get(PREFIX + identifier)
+        await admin.config_set("maxmemory", 1)
+        with self.assertRaisesRegex(SessionError, "redis_capacity_exceeded"):
+            await sessions.create("another project")
+        self.assertEqual(await admin.get(PREFIX + identifier), raw)
 
 
 class SessionWebTests(unittest.IsolatedAsyncioTestCase):
@@ -196,14 +202,11 @@ class SessionWebTests(unittest.IsolatedAsyncioTestCase):
         self.config = Config(model="test", base_url="https://test.invalid/v1", runs_dir=str(self.root / "runs"))
         self.model = ScriptModel(ModelReply(content="done"))
         self.manager = RunManager(self.config, lambda: self.model)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(self.manager)), base_url="http://127.0.0.1:8765")
-        token = (await self.client.get("/api/session")).json()["token"]
-        self.client.headers.update({"X-Harness-Token": token, "Origin": "http://127.0.0.1:8765"})
+        self.client = await self.enterAsyncContext(web_client(create_app(self.manager)))
         self.identifier = (await self.client.post("/api/sessions", json={"workspace": str(self.workspace)})).json()["session_id"]
 
     async def asyncTearDown(self):
         await self.manager.shutdown()
-        await self.client.aclose()
         self.tmp.cleanup()
 
     def body(self, **fields):
@@ -222,6 +225,12 @@ class SessionWebTests(unittest.IsolatedAsyncioTestCase):
         second = await self.run_model(second_model, task="What code?")
         self.assertNotEqual(first["run_id"], second["run_id"])
         self.assertEqual(second["result"]["model_calls"], 1)
+        turns = (await self.client.get(f"/api/sessions/{self.identifier}/messages")).json()["turns"]
+        self.assertEqual([turn["run_id"] for turn in turns], [first["run_id"], second["run_id"]])
+        self.assertEqual(turns[0]["answer"], "private code 73819")
+        self.assertNotIn("usage", turns[0])
+        doc, _ = await self.manager.sessions.load(self.identifier)
+        self.assertEqual([group["group_seq"] for group in doc["groups"]], [1, 2])
         self.assertIn("private code 73819", json.dumps(second_model.requests[0]))
         other = (await self.client.post("/api/sessions", json={"workspace": str(self.workspace)})).json()["session_id"]
         isolated = ScriptModel(ModelReply(content="unknown"))

@@ -88,14 +88,11 @@ class Config:
         if self.provider != "openai_compatible":
             raise ValueError("provider must be openai_compatible; simulated providers are not supported")
         for name in ("model", "base_url", "runs_dir", "tokenizer_encoding", "memory_db_path"):
-            if not isinstance(getattr(self, name), str):
+            value = getattr(self, name)
+            if not isinstance(value, str):
                 raise ValueError(f"{name} must be text")
-        if not self.runs_dir.strip():
-            raise ValueError("runs_dir must not be empty")
-        if not self.memory_db_path.strip():
-            raise ValueError("memory_db_path must not be empty")
-        if not self.tokenizer_encoding.strip():
-            raise ValueError("tokenizer_encoding must not be empty")
+            if name in {"runs_dir", "memory_db_path", "tokenizer_encoding"} and not value.strip():
+                raise ValueError(f"{name} must not be empty")
         if self.auto_compact_token_limit is not None and (
                 type(self.auto_compact_token_limit) is not int or self.auto_compact_token_limit < 1):
             raise ValueError("auto_compact_token_limit must be a positive integer or null")
@@ -119,7 +116,7 @@ class Config:
             raise ValueError("max_output_chars must be at least 128")
         if self.memory_retrieval_limit > 20 or self.max_memory_chars < 512:
             raise ValueError("memory limits require 1..20 entries and at least 512 characters")
-        if self.max_completion_tokens >= self.model_context_window * 95 // 100:
+        if self.input_token_budget <= 0:
             raise ValueError("max_completion_tokens must fit the model's usable context window")
         if self.network_enabled and self.max_output_chars < 4096:
             raise ValueError("network tools require max_output_chars >= 4096")
@@ -143,19 +140,22 @@ class Config:
         from .verification import validate_checks
         validate_checks(self.checks, self.shell_timeout_seconds)
         # 远程地址要求 HTTPS；仅回环地址允许 HTTP，便于本地模型服务和测试。
-        if self.provider == "openai_compatible":
-            if not self.model.strip():
-                raise ValueError("set HARNESS_MODEL or model in config")
-            url = urlsplit(self.base_url)
-            if (url.scheme not in {"http", "https"} or not url.hostname
-                    or url.username or url.password or url.query or url.fragment):
-                raise ValueError("base_url must be an API URL without credentials/query/fragment")
-            if url.scheme != "https" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
-                raise ValueError("remote model endpoints require HTTPS")
+        if not self.model.strip():
+            raise ValueError("set HARNESS_MODEL or model in config")
+        url = urlsplit(self.base_url)
+        if (url.scheme not in {"http", "https"} or not url.hostname
+                or url.username or url.password or url.query or url.fragment):
+            raise ValueError("base_url must be an API URL without credentials/query/fragment")
+        if url.scheme != "https" and url.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError("remote model endpoints require HTTPS")
 
     def snapshot(self) -> dict:
         # 转成可保存的普通字典，便于复盘某次运行使用的实际配置。
         return asdict(self)
+
+    @property
+    def input_token_budget(self) -> int:
+        return self.model_context_window * 95 // 100 - self.max_completion_tokens
 
     def compaction_threshold(self) -> int:
         window_limit = self.model_context_window * COMPACTION_WINDOW_PERCENT // 100

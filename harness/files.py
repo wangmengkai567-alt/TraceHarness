@@ -119,7 +119,7 @@ class FileTools:
         for parent in (candidate, *candidate.parents):
             if parent == self.root:
                 break
-            if parent.is_symlink() or (hasattr(parent, "is_junction") and parent.is_junction()):
+            if parent.is_symlink() or parent.is_junction():
                 raise FileError("write_link_rejected")
         content = content.removeprefix("\ufeff").replace("\r\n", "\n")
         # 先统一模型提交内容的内部格式；覆盖旧文件时再恢复旧文件的 BOM 和换行风格。

@@ -12,10 +12,6 @@ from .sessions import SessionError
 from .verification import model_target
 
 
-def request_chars(messages, schemas):
-    return len(json.dumps({"messages": messages, "tools": schemas}, ensure_ascii=False))
-
-
 class ModelInput:
     def __init__(self, calls, counter, context, network, workspace, sessions, session_id):
         self.calls, self.counter, self.context = calls, counter, context
@@ -56,7 +52,7 @@ class ModelInput:
             )})
         return messages
 
-    async def prepare(self, turn, concise_recovery, run_tools, group_seq):
+    async def prepare(self, turn, concise_recovery, run_tools):
         calls, context, counter = self.calls, self.context, self.counter
         config, store = calls.config, calls.store
         final_response_only = (turn == config.max_turns or concise_recovery
@@ -69,19 +65,24 @@ class ModelInput:
 
         messages = compose()
         # 达到阈值时尝试压缩。即使没有可压缩的组，最终请求也必须满足字符上限和窗口预算。
-        input_tokens = counter.count(messages, schemas)
+        input_tokens, request_size = counter.measure(messages, schemas)
         if input_tokens >= config.compaction_threshold():
-            await self.compact(turn, messages, schemas, compose, group_seq)
-            final_response_only = (final_response_only or calls.count == config.max_model_calls - 1)
-            schemas = [] if final_response_only else run_tools.schemas()
-            messages = compose()
-            input_tokens = counter.count(messages, schemas)
+            # 组号从 1 开始，已覆盖的组数就是下一组的切片起点。保留最近的完整交互。
+            groups = context.groups[context.summary["covered_group_seq"]:-config.recent_history_turns]
+            if groups:
+                messages, input_tokens, request_size = await self.compact(
+                    turn, groups, schemas, compose, input_tokens, request_size)
+            if not final_response_only and calls.count == config.max_model_calls - 1:
+                # 摘要后只剩一次请求时，收尾提示和可用工具都发生了变化。
+                final_response_only = True
+                schemas = []
+                messages = compose()
+                input_tokens, request_size = counter.measure(messages, schemas)
         if final_response_only:
             store.emit("final_response_requested", turn=turn, max_turns=config.max_turns)
-        request_size = request_chars(messages, schemas)
         if request_size > config.max_input_chars:
             raise Halt(Status.BUDGET_EXCEEDED, "input_char_limit")
-        if input_tokens + config.max_completion_tokens > config.model_context_window * 95 // 100:
+        if input_tokens > config.input_token_budget:
             raise Halt(Status.BUDGET_EXCEEDED, "input_token_limit")
         measurement = {"input_chars": request_size, "input_tokens_estimate": input_tokens,
             "tokenizer_encoding": config.tokenizer_encoding, "model_context_window": config.model_context_window,
@@ -92,35 +93,31 @@ class ModelInput:
         store.write_json("context.json", measurement)
         return messages, schemas, input_tokens, final_response_only
 
-    async def compact(self, turn, messages, schemas, compose, group_seq):
+    async def compact(self, turn, groups, schemas, compose, before_tokens, before_chars):
         calls, context, counter = self.calls, self.context, self.counter
         config, store = calls.config, calls.store
         sessions, session_id = self.sessions, self.session_id
         # 生成摘要与回答共用模型调用预算。
-        groups = context.compressible_groups(config.recent_history_turns)
-        if not groups:
-            return
         previous = copy.deepcopy(context.summary)
         summary_messages = summary_prompt(previous, groups, config.max_summary_chars)
-        summary_input_chars = request_chars(summary_messages, [])
-        before = request_chars(messages, schemas)
+        summary_tokens, summary_input_chars = counter.measure(summary_messages, [])
         details = {"session_id": session_id, "version": previous["version"] + 1,
                    "from_group_seq": previous["covered_group_seq"] + 1,
                    "covered_group_seq": groups[-1]["group_seq"],
-                   "input_chars_before": before, "summary_input_chars": summary_input_chars,
-                   "input_tokens_before_estimate": counter.count(messages, schemas),
-                   "summary_input_tokens_estimate": counter.count(summary_messages, []),
+                   "input_chars_before": before_chars, "summary_input_chars": summary_input_chars,
+                   "input_tokens_before_estimate": before_tokens,
+                   "summary_input_tokens_estimate": summary_tokens,
                    "threshold_tokens": config.compaction_threshold(),
                    "tokenizer_encoding": config.tokenizer_encoding}
         began = time.monotonic()
         try:
             if summary_input_chars > config.max_input_chars:
                 raise Halt(Status.BUDGET_EXCEEDED, "summary_input_char_limit")
-            if details["summary_input_tokens_estimate"] + config.max_completion_tokens > config.model_context_window * 95 // 100:
+            if summary_tokens > config.input_token_budget:
                 raise Halt(Status.BUDGET_EXCEEDED, "summary_input_token_limit")
             try:
                 response = await calls.request(summary_messages, [], turn=turn, summary=details, groups=groups,
-                                               input_tokens=details["summary_input_tokens_estimate"])
+                                               input_tokens=summary_tokens)
             except ModelError as error:
                 if error.code == "model_completion_token_limit":
                     raise Halt(Status.BUDGET_EXCEEDED, "summary_completion_token_limit") from None
@@ -130,18 +127,17 @@ class ModelInput:
                                                   config.max_summary_chars))
             validate_summary(candidate, len(context.groups), config.max_summary_chars)
             candidate_messages = compose(candidate)
-            after = request_chars(candidate_messages, schemas)
             # 用同一组工具声明重建请求，字符数和预估 Token 数都必须下降。
-            after_tokens = counter.count(candidate_messages, schemas)
+            after_tokens, after = counter.measure(candidate_messages, schemas)
             if after > config.max_input_chars:
                 raise Halt(Status.BUDGET_EXCEEDED, "summary_input_still_exceeded")
-            if after_tokens + config.max_completion_tokens > config.model_context_window * 95 // 100:
+            if after_tokens > config.input_token_budget:
                 raise Halt(Status.BUDGET_EXCEEDED, "summary_input_token_limit")
-            if after >= before or after_tokens >= details["input_tokens_before_estimate"]:
+            if after >= before_chars or after_tokens >= before_tokens:
                 raise ModelError("summary_not_reduced")
             if sessions:
                 await calls.controlled(sessions.save_summary(session_id, store.run_id, previous,
-                    candidate, group_seq), 3, "summary_storage_timeout")
+                    candidate, len(context.groups)), 3, "summary_storage_timeout")
             # 有会话时先提交到 Redis，防止本地摘要的覆盖范围领先于持久化记录。
             context.summary = candidate
             store.write_json("summary.json", candidate)
@@ -149,7 +145,7 @@ class ModelInput:
                        input_tokens_after_estimate=after_tokens,
                        summary_chars=len(candidate["text"]), usage=response.usage or None,
                        elapsed_seconds=round(time.monotonic() - began, 3), summary=candidate)
-            return
+            return candidate_messages, after_tokens, after
         except (Halt, ModelError, SessionError, asyncio.CancelledError) as error:
             reason = (error.reason if isinstance(error, Halt) else
                       error.code if isinstance(error, (ModelError, SessionError)) else "task_cancelled")

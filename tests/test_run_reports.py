@@ -12,8 +12,7 @@ from harness.runner import Runner
 from harness.verification import validate_checks
 from harness.web import APIError, RunManager
 from tests.redis_support import session_body
-from tests.test_runner import ScriptModel
-from tests.test_stage_two import action, plan
+from tests.fakes import ScriptModel, action, plan
 
 
 CHECK = {"id": "total", "type": "json_value", "path": "report.json", "pointer": "/items/0/a~1b~0", "text": "1"}

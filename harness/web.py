@@ -36,13 +36,20 @@ from .sandbox import recover
 from .processes import TerminationUnconfirmed
 from .contracts import ModelError, ToolResult
 from .clarification import MAX_ANSWER_CHARS
-from .sessions import Sessions, SessionError
+from .sessions import SESSION_ID, Sessions, SessionError
 from .session_context import SessionContext
 from .memory import Memory, MemoryError
 from .ownership import RunRootError, RunRootLock
 from urllib.parse import parse_qs, quote
 
 STATIC = Path(__file__).with_name("static")
+STATIC_FILES = {
+    "/": ("index.html", "text/html"),
+    "/horizon.svg": ("horizon.svg", "image/svg+xml"),
+    "/style.css": ("style.css", "text/css"),
+    **{f"/{name}.js": (f"{name}.js", "text/javascript")
+       for name in ("app", "review", "settings", "workspaces", "sidebar", "conversation")},
+}
 WORKSPACES = Path.home() / "Harness Workspaces"
 # 请求体限制按字节计算；事件分页和详情预览限制用于避免一次返回过多内容。
 MAX_BODY = 131072
@@ -216,8 +223,6 @@ class RunManager:
         self.process_control_blocked = False
         # 一旦无法确认命令进程树退出，就阻止新任务；此内存标记只在服务重启后重置。
         self.active: ActiveRun | None = None
-        # 终态文件是结果依据；没有终态的旧运行只展示为中断，不从磁盘恢复后台任务。
-        self.jobs: set[asyncio.Task] = set()
         self.sessions = Sessions(config)
         self.owner = uuid4().hex
         self.start_lock = asyncio.Lock()
@@ -249,7 +254,7 @@ class RunManager:
                 raise APIError(400, exc.code) from None
             return {"ok": True}
         async with self.start_lock:
-            if self.active and self.active.job and not self.active.job.done():
+            if self.running:
                 raise APIError(409, "another_run_is_active")
             try:
                 await asyncio.to_thread(self.profiles.change, action, body)
@@ -268,7 +273,7 @@ class RunManager:
                 doc, _ = await self.sessions.load(identifier)
                 return SessionContext(doc, self.config, self.memory).info()
             async with self.start_lock:
-                if self.active and self.active.job and not self.active.job.done():
+                if self.running:
                     raise APIError(409, "another_run_is_active")
                 if body["model_profile"] != self.profiles.active:
                     raise APIError(409, "model_profile_changed")
@@ -300,10 +305,10 @@ class RunManager:
             if self.process_control_blocked or any(self.live(i) for i in ids):
                 raise APIError(409, "run_delete_blocked")
             if session_id:
-                rows = await asyncio.to_thread(recent_runs, self.root, None)
+                rows = await asyncio.to_thread(recent_runs, self.root)
                 if {row["run_id"] for row in rows if row["session_id"] == session_id} != set(ids):
                     raise APIError(409, "conversation_changed")
-                if self.active and self.active.session_id == session_id and self.live(self.active.store.run_id):
+                if (active := self.running) and active.session_id == session_id:
                     raise APIError(409, "run_delete_blocked")
             directories = [self.folder(i) for i in ids]
             projects = set()
@@ -340,11 +345,14 @@ class RunManager:
         except FileNotFoundError:
             raise APIError(404, "run_not_found") from None
 
-    def live(self, run_id):
+    @property
+    def running(self) -> ActiveRun | None:
         record = self.active
-        if record and record.store.run_id == run_id and record.job and not record.job.done():
-            return record
-        return None
+        return record if record and record.job and not record.job.done() else None
+
+    def live(self, run_id):
+        record = self.running
+        return record if record and record.store.run_id == run_id else None
 
     def transient_status(self, run_id):
         record = self.live(run_id)
@@ -360,12 +368,6 @@ class RunManager:
         if not record or record.status == "finalizing":
             raise APIError(409, "run_not_active")
         return record
-
-    def track(self, record: ActiveRun, operation):
-        # 保留后台任务引用，结束后移除；关闭服务时据此等待全部任务完成清理。
-        record.job = asyncio.create_task(operation)
-        self.jobs.add(record.job)
-        record.job.add_done_callback(self.jobs.discard)
 
     async def start(self, body: dict, uploads: dict[str, bytes] | None = None) -> dict:
         if self.compacting:
@@ -413,17 +415,16 @@ class RunManager:
         # 同一会话内重试时比较请求签名。本地输入按相对路径计入，上传附件按文件名和内容摘要计入。
         session_id, request_id = body.get("session_id"), body.get("request_id")
         if mode == "model":
-            from .sessions import SESSION_ID
             if not isinstance(request_id, str) or not SESSION_ID.fullmatch(request_id):
                 raise APIError(400, "invalid_request_id")
             doc, _ = await self.sessions.load(session_id)
             if doc["project"] != os.path.normcase(str(path)):
                 raise APIError(409, "session_project_mismatch")
-            if (self.active and self.active.job and not self.active.job.done()
-                    and self.active.session_id == session_id and self.active.request_id == request_id):
-                if self.active.request_signature != signature:
+            active = self.running
+            if active and active.session_id == session_id and active.request_id == request_id:
+                if active.request_signature != signature:
                     raise APIError(409, "request_id_conflict")
-                return {"run_id": self.active.store.run_id, "duplicate": True}
+                return {"run_id": active.store.run_id, "duplicate": True}
             if request_id in doc["requests"]:
                 request = doc["requests"][request_id]
                 if request["signature"] != signature:
@@ -435,7 +436,7 @@ class RunManager:
                 raise APIError(409, "session_group_limit")
         elif session_id is not None or request_id is not None:
             raise APIError(400, "demo_has_no_session")
-        if self.active and self.active.job and not self.active.job.done():
+        if self.running:
             raise APIError(409, "another_run_is_active")
         try:
             names = input_names(path, submitted + list(uploads), uploads=uploads)
@@ -455,11 +456,10 @@ class RunManager:
             raise APIError(503, "model_configuration_unavailable") from None
         store = RunStore(self.root, self.secrets)
         record = ActiveRun(store, session_id=session_id, request_id=request_id, request_signature=signature)
+        operation = (self.run_model(record, task, path, model, names, extra, uploads)
+                     if mode == "model" else self.run_demo(record, task, path))
+        record.job = asyncio.create_task(operation)
         self.active = record
-        if mode == "model":
-            self.track(record, self.run_model(record, task, path, model, names, extra, uploads))
-        else:
-            self.track(record, self.run_demo(record, task, path))
         return {"run_id": store.run_id}
 
     async def run_model(self, record: ActiveRun, task: str, workspace: Path, model, names, checks, uploads):
@@ -468,7 +468,7 @@ class RunManager:
         try:
             runner = Runner(self.config, model, secrets=self.secrets,
                             on_text=record.receive_text if isinstance(model, OpenAICompatibleModel) else None,
-                            approve=lambda spec: self.request_approval(record, spec),
+                            approve=lambda spec: self.request_approval(record, {**spec, "type": "shell"}, self.approval_timeout),
                             ask=lambda call_id, question, duration: self.request_question(record, call_id, question, duration),
                             phase=lambda value: setattr(record, "status", value))
             result = await runner.run(
@@ -508,8 +508,7 @@ class RunManager:
         record.store.write_json("question.json", record.question)
         record.store.emit("user_question_requested", **record.question)
         try:
-            answer = await asyncio.shield(record.answer)
-            return ToolResult(True, data={"question_id": record.question["question_id"], "answer": answer})
+            return await asyncio.shield(record.answer)
         except asyncio.CancelledError:
             if record.question["status"] == "pending":
                 state = ("expired" if not record.cancel.is_set()
@@ -542,38 +541,37 @@ class RunManager:
         question.update(status="answered", answer=body["answer"], answered_at=utc_now())
         record.store.write_json("question.json", question)
         record.store.emit("user_answer_received", **question)
-        record.answer.set_result(body["answer"])
+        record.answer.set_result(feedback)
         return {"accepted": True}
 
-    async def request_approval(self, record: ActiveRun, spec: dict):
-        # Shell 调用暂停在这里：发布一次性审批内容，等待 decide 设置 Future 的结果。
+    async def request_approval(self, record: ActiveRun, spec: dict, duration: float):
+        # 演练和 Shell 共用一次性审批，只有 Shell 工具能执行获批命令。
         previous_status = record.status
-        duration = self.approval_timeout
         record.approval = {**spec, "id": uuid4().hex, "run_id": record.store.run_id,
-                           "type": "shell", "status": "pending", "approval_timeout_seconds": duration}
+                           "status": "pending", "approval_timeout_seconds": duration}
         record.approval_deadline = time.monotonic() + duration
         record.decision = asyncio.get_running_loop().create_future()
         record.status = "awaiting_approval"
         record.store.emit("approval_requested", **record.approval)
+        cancelled = asyncio.create_task(record.cancel.wait())
         try:
-            # shield 避免等待超时直接取消共享 Future；过期/取消状态由本函数统一记录。
-            decision = await asyncio.wait_for(asyncio.shield(record.decision), duration)
+            done, _ = await asyncio.wait({record.decision, cancelled}, timeout=duration,
+                                         return_when=asyncio.FIRST_COMPLETED)
             if record.cancel.is_set():
                 return "cancelled"
-            return decision
-        except TimeoutError:
+            if record.decision in done:
+                return record.decision.result()
             record.approval["status"] = "expired"
             record.store.emit("approval_expired", approval_id=record.approval["id"])
             return "expired"
-        except asyncio.CancelledError:
-            record.approval["status"] = "cancelled"
-            record.store.emit("approval_cancelled", approval_id=record.approval["id"])
-            raise
         finally:
-            # 回到审批前的 running/verifying 阶段；已失效 Future 不允许后续请求再决定。
-            if not record.decision.done():
-                record.decision.cancel()
             record.status = previous_status
+            record.decision.cancel()
+            cancelled.cancel()
+            if record.approval["status"] == "pending":
+                record.approval["status"] = "cancelled"
+                record.store.emit("approval_cancelled", approval_id=record.approval["id"])
+            await asyncio.gather(cancelled, return_exceptions=True)
 
     async def run_demo(self, record: ActiveRun, task: str, workspace: Path):
         """演练批准、拒绝、过期和取消状态，不调用模型，也不执行真实命令。"""
@@ -584,40 +582,21 @@ class RunManager:
                          "started_at": utc_now(), "config": self.config.snapshot()})
         store.emit("run_started", provider="approval_demo")
         duration = min(self.approval_timeout, self.config.total_timeout_seconds)
-        record.approval_deadline = time.monotonic() + duration
-        record.approval = {"id": uuid4().hex, "run_id": store.run_id,
-                           "type": "simulation", "label": "模拟操作：记录一次批准结果，不执行命令或文件写入",
-                           "workspace": str(workspace), "timeout_seconds": duration,
-                           "status": "pending"}
-        record.decision = asyncio.get_running_loop().create_future()
-        record.status = "awaiting_approval"
-        store.emit("approval_requested", **record.approval)
-        cancelled = asyncio.create_task(record.cancel.wait())
-        # 同时等待用户决定与取消；演练仍保存自己的元数据、事件和最终结果。
+        spec = {"type": "simulation", "label": "模拟操作：记录一次批准结果，不执行命令或文件写入",
+                "workspace": str(workspace)}
         status, reason, answer = "unverified", "approval_demo_rejected", "模拟操作已拒绝。"
         try:
-            done, _ = await asyncio.wait({record.decision, cancelled}, timeout=duration,
-                                         return_when=asyncio.FIRST_COMPLETED)
-            if record.cancel.is_set():
+            decision = await self.request_approval(record, spec, duration)
+            if decision == "cancelled":
                 status, reason, answer = "cancelled", "user_cancelled", "模拟运行已取消。"
-                record.approval["status"] = "cancelled"
-                store.emit("approval_cancelled", approval_id=record.approval["id"])
-            elif record.decision not in done:
+            elif decision == "expired":
                 status, reason, answer = "budget_exceeded", "approval_timeout", "模拟审批已过期。"
-                record.approval["status"] = "expired"
-                store.emit("approval_expired", approval_id=record.approval["id"])
-            elif record.decision.result() == "approve":
+            elif decision == "approve":
                 reason, answer = "approval_demo_completed", "已批准：模拟操作完成，未执行真实命令。"
                 store.emit("simulated_action_completed", approval_id=record.approval["id"])
         except asyncio.CancelledError:
             status, reason, answer = "cancelled", "server_shutdown", "服务关闭，模拟运行已取消。"
-            record.approval["status"] = "cancelled"
-            store.emit("approval_cancelled", approval_id=record.approval["id"])
         finally:
-            cancelled.cancel()
-            await asyncio.gather(cancelled, return_exceptions=True)
-            if not record.decision.done():
-                record.decision.cancel()
             record.status = status
             result = {"schema_version": 1, "run_id": store.run_id, "status": status,
                       "reason": reason, "answer": answer, "verified": False, "state": None,
@@ -725,7 +704,6 @@ class RunManager:
                 "summary": read_json(folder / "summary.json"), "context": read_json(folder / "context.json"),
                 "long_term_memory": read_json(folder / "long_term_memory.json", {"entries": [], "references": []}),
                 "checks": {"verified": bool(result and result.get("verified")),
-                           "evidence": result.get("checks", []) if result else [],
                            "note": ("仅所配置检查项通过，不代表全部需求已验证。" if result and result.get("verified") else
                                     "最终产物核对失败，检查记录仅代表检查时的版本。" if result and result["reason"] in {
                                         "workspace_collection_incomplete", "verified_file_changed"} else
@@ -754,7 +732,7 @@ class RunManager:
             if set(body) != {"title"} or not isinstance(title, str) or not 1 <= len(title.strip()) <= 100:
                 raise APIError(400, "invalid_conversation_title")
             async with self.start_lock:
-                rows = await asyncio.to_thread(recent_runs, self.root, None)
+                rows = await asyncio.to_thread(recent_runs, self.root)
                 if not any(row["session_id"] == thread[1] for row in rows):
                     raise APIError(404, "conversation_missing")
                 self.navigation.rename(thread[1], title.strip())
@@ -766,7 +744,7 @@ class RunManager:
             return {"entries": self.memory.list(body)}
         if method == "POST" and path in {"/api/memory/create", "/api/memory/update", "/api/memory/delete"}:
             # 运行期间仍可查询长期记忆，但禁止修改，以免本轮依赖的条目发生变化。
-            if self.active and self.active.job and not self.active.job.done():
+            if self.running:
                 raise APIError(409, "memory_run_active")
             return {"entry": self.memory.mutate(path.rsplit("/", 1)[1], body)}
         if method == "POST" and path == "/api/sessions":
@@ -789,8 +767,7 @@ class RunManager:
         if method == "POST" and path == "/api/history/delete":
             return await self.delete_history(body)
         if method == "GET" and path == "/api/runs":
-            rows = await asyncio.to_thread(recent_runs, self.root, None)
-            rows.sort(key=lambda row: (row["started_at"] or "", row["run_id"]), reverse=True)
+            rows = await asyncio.to_thread(recent_runs, self.root)
             return {"workspaces": self.navigation.paths, "titles": self.navigation.titles,
                     "runs": [{**row, "status": row["status"] or self.transient_status(row["run_id"])}
                              for row in rows]}
@@ -868,15 +845,16 @@ class RunManager:
     async def shutdown(self):
         # 关闭服务时先发取消信号，再等待后台任务完成，使进程树清理和结果落盘有机会结束。
         async with self.start_lock:
-            if self.active and self.active.job and not self.active.job.done():
-                self.active.cancel.set()
-            pending = asyncio.gather(*list(self.jobs), return_exceptions=True)
             try:
-                try:
-                    await asyncio.shield(pending)
-                except asyncio.CancelledError:
-                    await pending
-                    raise
+                record = self.running
+                if record:
+                    record.cancel.set()
+                    pending = asyncio.gather(record.job, return_exceptions=True)
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        await pending
+                        raise
             finally:
                 try:
                     await self.sessions.close()
@@ -912,7 +890,6 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
             await manager.shutdown()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.manager = manager
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -957,7 +934,7 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
                 "process_control_blocked": manager.process_control_blocked,
                 "input_bytes": INPUT_BYTES, "input_count": INPUT_FILES, "read_bytes": manager.config.max_file_bytes,
                 "models": manager.profiles.public(),
-                "model": manager.config.model, "check_ids": [item["id"] for item in manager.config.checks],
+                "check_ids": [item["id"] for item in manager.config.checks],
                 "verification_scripts": sorted(verification_scripts(manager.config.checks)),
                 "network_enabled": manager.config.network_enabled,
                 "network_available": manager.config.network_enabled and bool(os.environ.get("TAVILY_API_KEY"))}
@@ -966,17 +943,8 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
     async def route(request: Request, path: str):
         # 静态资源仅映射固定路径，其他请求在读取有界 JSON 后交给业务路由。
         url = "/" + path
-        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/workspaces.js",
-                                                "/conversation.js", "/sidebar.js", "/horizon.svg", "/style.css"}:
-            name, mime = {"/": ("index.html", "text/html"),
-                          "/review.js": ("review.js", "text/javascript"),
-                          "/settings.js": ("settings.js", "text/javascript"),
-                          "/workspaces.js": ("workspaces.js", "text/javascript"),
-                          "/sidebar.js": ("sidebar.js", "text/javascript"),
-                          "/conversation.js": ("conversation.js", "text/javascript"),
-                          "/horizon.svg": ("horizon.svg", "image/svg+xml"),
-                          "/app.js": ("app.js", "text/javascript"),
-                          "/style.css": ("style.css", "text/css")}[url]
+        if request.method == "GET" and url in STATIC_FILES:
+            name, mime = STATIC_FILES[url]
             return Response((STATIC / name).read_bytes(), media_type=mime)
         if getattr(request.state, "attachments", False):
             body, uploads = await read_attachments(request)
