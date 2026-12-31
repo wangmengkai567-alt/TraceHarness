@@ -63,6 +63,7 @@ def _match_json(content, spec):
 
 def validate_checks(checks, shell_timeout):
     # 启动前验证检查结构、唯一 ID、工作目录相对路径，以及命令和时限是否合法。
+    # 单项命令时限不能超过 shell_timeout，执行时还受本次运行剩余时间限制。
     if not isinstance(checks, list) or len(checks) > 20:
         raise ValueError("checks must be a list of at most 20 checks")
     ids = set()
@@ -144,8 +145,8 @@ def repair_notice(evidence):
 
 
 async def verify(checks, files, dispatch, check_budget, store, evidence):
-    # 逐项执行并就地填充 evidence；先记 running，便于中断时仍能识别未完成的检查。
-    # 命令可能改写产物，所有文件条件必须读取最后一条命令结束后的版本。
+    # 验收命令可能改写产物，先执行全部命令，再检查工作副本中的最终文件。
+    # 每项开始前核对预算并记为 running，便于中断后识别尚未完成的检查。
     for spec in sorted(checks, key=lambda entry: entry["type"] != "shell"):
         check_budget()
         item = {"id": spec["id"], **model_target(spec), "passed": False, "status": "running"}

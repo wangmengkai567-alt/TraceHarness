@@ -11,6 +11,7 @@ MAX_ANSWER_CHARS = 4000
 
 
 class ClarificationTools:
+    # Web 运行通过 ask 回调等待回答，回复作为本次工具调用的结果返回。
     def __init__(self, core, ask):
         self.core, self.ask = core, ask
 
@@ -23,6 +24,7 @@ class ClarificationTools:
             ["question"])]
 
     async def execute(self, call):
+        # 用户回答只补充任务信息，命令审批和验收条件仍由各自的流程控制。
         if call.name != "ask_user":
             return await self.core.execute(call)
         try:

@@ -47,6 +47,7 @@ class TaskContext:
         self.plan: list[dict] = []
         self.long_term_memory = long_term_memory or []
         self.session_history = session_history
+        # 续聊时沿用可见的交互组和累计摘要。计划与任务记忆按本次目标重新初始化。
         self.groups = copy.deepcopy(session_history["groups"]) if session_history else []
         self.summary = copy.deepcopy(session_history["summary"]) if session_history else empty_summary()
         self.notices: list[dict] = []
@@ -133,16 +134,17 @@ class TaskContext:
             return ToolResult(False, error="invalid_state_arguments")
 
     def record_group(self, messages):
-        # Only called after every corresponding tool result and Redis commit succeeded.
+        # 调用方负责收齐本组反馈。有会话时，还须先确认 Redis 写入成功。
         self.groups.append({"group_seq": len(self.groups) + 1, "run_id": self.store.run_id,
                             "task": self.task, "messages": copy.deepcopy(messages)})
 
     def compressible_groups(self, recent_turns):
+        # 组号从 1 开始，已覆盖的组数恰好是下一组的切片起点。末尾保留的组不参与本次摘要。
         end = max(self.summary["covered_group_seq"], len(self.groups) - recent_turns)
         return self.groups[self.summary["covered_group_seq"]:end]
 
     def assemble(self, summary=None) -> list[dict]:
-        # All uncovered groups remain visible until a validated summary is committed.
+        # 可用候选摘要试算请求大小。提交前仍以 self.summary 为准，失败时保留原有覆盖范围。
         summary = self.summary if summary is None else summary
         fixed = [{"role": "system", "content": PRIORITY},
                  {"role": "system", "content": "Project rules snapshot:\n" + json.dumps(self.rules, ensure_ascii=False)}]

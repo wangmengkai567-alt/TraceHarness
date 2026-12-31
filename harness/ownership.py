@@ -14,6 +14,7 @@ class RunRootError(Exception):
 
 
 class RunRootLock:
+    # 锁的有效期取决于打开的文件句柄，仅凭锁文件存在无法判断目录是否被占用。
     def __init__(self, root: Path):
         self.root = Path(root).resolve()
         self._file = None
@@ -47,12 +48,14 @@ class RunRootLock:
         return self
 
     def require(self, root: Path) -> None:
+        # 子进程可能继承锁对象。借用前必须核对持锁进程和记录根目录。
         if self._file is None or self._file.closed or self._pid != os.getpid():
             raise RunRootError("run_root_lock_not_held")
         if Path(root).resolve() != self.root:
             raise RunRootError("run_root_lock_mismatch")
 
     def close(self) -> None:
+        # 释放句柄后保留锁文件，避免删除再创建导致并发进程锁住不同文件。
         if self._file is not None:
             try:
                 self._file.close()

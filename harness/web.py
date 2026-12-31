@@ -125,6 +125,7 @@ class ActiveRun:
     # 回答与命令审批使用独立 Future，不能交叉授权。
     answer: asyncio.Future | None = None
     question_deadline: float = 0
+    # 运行启动后、请求信息写入 Redis 前，也需要识别客户端重试。
     session_id: str | None = None
     request_id: str | None = None
     request_signature: str | None = None
@@ -369,7 +370,7 @@ class RunManager:
     async def start(self, body: dict, uploads: dict[str, bytes] | None = None) -> dict:
         if self.compacting:
             raise APIError(409, "session_compacting")
-        # Redis awaits must not let two requests bypass the single-active-run check.
+        # 启动期间会等待 Redis，需串行完成检查和登记，避免两个请求同时占用运行名额。
         async with self.start_lock:
             return await self.start_locked(body, uploads or {})
 
@@ -409,6 +410,7 @@ class RunManager:
                 raise APIError(400, "invalid_input_files")
             identity["uploads"] = {name: digest(data) for name, data in uploads.items()}
         signature = digest(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        # 同一会话内重试时比较请求签名。本地输入按相对路径计入，上传附件按文件名和内容摘要计入。
         session_id, request_id = body.get("session_id"), body.get("request_id")
         if mode == "model":
             from .sessions import SESSION_ID
@@ -494,6 +496,7 @@ class RunManager:
                 self.process_control_blocked = True
 
     async def request_question(self, record: ActiveRun, call_id: str, question: str, duration: float):
+        # 等待用户期间保留原运行，收到回答后将其作为本次工具反馈返回。
         previous_status = record.status
         record.question = {"run_id": record.store.run_id, "question_id": uuid4().hex,
                            "tool_call_id": call_id, "question": question, "status": "pending",
@@ -521,6 +524,7 @@ class RunManager:
             record.status = previous_status
 
     async def respond(self, run_id: str, question_id: str, body: dict):
+        # 回答必须对应当前尚未过期的问题，序列化后的完整工具反馈也要符合输出预算。
         record = self.current(run_id)
         if (set(body) != {"answer"} or not isinstance(body["answer"], str)
                 or not body["answer"].strip() or len(body["answer"]) > MAX_ANSWER_CHARS):
@@ -534,7 +538,7 @@ class RunManager:
         feedback = ToolResult(True, data={"question_id": question_id, "answer": body["answer"]})
         if len(json.dumps(feedback.wire(), ensure_ascii=False)) > self.config.max_output_chars:
             raise APIError(400, "answer_output_limit")
-        # Mark received before waking the waiter; duplicate requests cannot both succeed.
+        # 先标记已回答并写入记录，再唤醒等待方，防止重复接收同一问题的回答。
         question.update(status="answered", answer=body["answer"], answered_at=utc_now())
         record.store.write_json("question.json", question)
         record.store.emit("user_answer_received", **question)
@@ -761,7 +765,7 @@ class RunManager:
         if method == "POST" and path == "/api/memory/list":
             return {"entries": self.memory.list(body)}
         if method == "POST" and path in {"/api/memory/create", "/api/memory/update", "/api/memory/delete"}:
-            # No edits while an input/model/tool batch is in flight. Read requests remain available.
+            # 运行期间仍可查询长期记忆，但禁止修改，以免本轮依赖的条目发生变化。
             if self.active and self.active.job and not self.active.job.done():
                 raise APIError(409, "memory_run_active")
             return {"entry": self.memory.mutate(path.rsplit("/", 1)[1], body)}
@@ -810,6 +814,7 @@ class RunManager:
                     raise APIError(409, "invalid_run_report") from None
                 raise APIError(400, code) from None
         if method == "GET" and action and action.startswith(("artifact?", "diff?")):
+            # 差异预览和下载都以运行结束时的变更清单为准。下载前还要核对文件大小和哈希。
             folder = self.folder(run_id)
             if not (folder / "result.json").is_file():
                 raise APIError(409, "run_not_finished")

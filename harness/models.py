@@ -64,8 +64,8 @@ def parse_reply(payload: dict, config: Config) -> ModelReply:
         if len({call.id for call in calls}) != len(calls):
             raise ModelError("duplicate_tool_call_id", usage=usage)
         reply = ModelReply(content, tuple(calls), usage, reason)
-        # Bound what the harness retains and forwards, not vendor-only reasoning/metadata.
-        # The complete raw response still has its independent HTTP byte limit.
+        # 按后续轮次可见的消息 JSON 计算字符数，服务商附带的推理字段和用量信息不计入。
+        # 完整响应在接收时另受字节上限约束。
         output_size = len(json.dumps(reply.message(), ensure_ascii=False))
         if output_size > config.max_output_chars:
             raise ModelError("model_output_limit", usage=usage)

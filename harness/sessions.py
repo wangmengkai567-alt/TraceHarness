@@ -21,6 +21,8 @@ from .memory import validate_refs, MemoryError
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 PREFIX = "harness:sessions:"
 TERMINAL = {"completed", "unverified", "failed", "cancelled", "budget_exceeded", "verification_failed", "interrupted"}
+# Redis 在同一段脚本中比较并写入会话文档，避免并发更新互相覆盖。
+# 返回 1 表示写入成功，0 表示创建或更新冲突，-1 表示更新时原键已消失。
 CAS = """
 local previous = redis.call('GET', KEYS[1])
 if ARGV[1] == '' then
@@ -39,6 +41,7 @@ class SessionError(Exception):
 
 
 def validate_group(messages):
+    # 一组交互包含一条模型回复及其全部工具反馈，调用 ID 和反馈顺序必须逐一对应。
     if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
         raise SessionError("session_data_corrupt")
     assistant = messages[0]
@@ -74,6 +77,7 @@ def validate_group(messages):
 
 
 def valid_pending(items):
+    # pending 中的调用可能已产生副作用。中断后只能标记结果未知，不能自动重放。
     return (isinstance(items, list) and all(isinstance(item, dict)
         and set(item) == {"call_id", "name", "outcome"} and isinstance(item["call_id"], str)
         and bool(item["call_id"]) and isinstance(item["name"], str) and bool(item["name"])
@@ -82,6 +86,7 @@ def valid_pending(items):
 
 
 class Sessions:
+    # 续聊上下文以 Redis 为准。磁盘上的运行记录可用于展示历史问答，无法恢复过期会话。
     def __init__(self, config):
         self.config = config
         self.password = os.environ.get("HARNESS_REDIS_PASSWORD", "")
@@ -93,6 +98,7 @@ class Sessions:
         await self.client.aclose()
 
     async def command(self, name, *args, **kwargs):
+        # 将 Redis 故障转成稳定错误码，避免把连接细节或凭据暴露给调用方。
         if not self.password:
             raise SessionError("redis_password_missing")
         try:
@@ -113,6 +119,7 @@ class Sessions:
         return PREFIX + identifier
 
     def decode(self, raw, identifier):
+        # 读写共用校验逻辑，避免不完整的交互组或越界的摘要进入下一次请求。
         try:
             if len(raw) > self.config.max_session_bytes:
                 raise ValueError
@@ -172,6 +179,7 @@ class Sessions:
             raise SessionError("session_data_corrupt") from None
 
     async def load(self, identifier):
+        # 读取不延长 TTL。会话过期后由调用方显式创建新会话。
         raw = await self.command("get", self.key(identifier))
         if raw is None:
             raise SessionError("session_missing_or_expired")
@@ -190,6 +198,7 @@ class Sessions:
             raise SessionError("session_update_conflict")
 
     async def write(self, previous, doc):
+        # 副本用于生成新版本，原始字节用于比较 Redis 中的内容是否仍与读取时一致。
         updated = copy.deepcopy(doc)
         now = datetime.now(timezone.utc)
         updated.update(updated_at=now.isoformat(), expires_at=(now + timedelta(seconds=self.config.session_ttl_seconds)).isoformat(),
@@ -220,6 +229,7 @@ class Sessions:
 
     async def save_summary(self, identifier, run_id, previous_summary, summary, expected_group_seq):
         """One CAS commits content and coverage together; raw groups are never removed."""
+        # 生成摘要期间可能有并发写入，提交前再次核对旧摘要和交互组数。
         doc, raw = await self.load(identifier)
         last = doc["last_run"]
         if not last or last["run_id"] != run_id or last["status"] != "running" or last["pending"]:
@@ -251,6 +261,8 @@ class Sessions:
 
     async def begin(self, identifier, project, run_id, task, owner, request_id, *, previous_run_finished=False,
                     request_signature=None, memory=None, memory_refs=None):
+        # owner 标识服务实例，request_id 与请求签名一起用于识别重复提交。
+        # 返回持久化后的会话及供本次运行使用的历史视图，两者的记忆可见范围可能不同。
         doc, raw = await self.load(identifier)
         if doc["project"] != project:
             raise SessionError("session_project_mismatch")
@@ -260,6 +272,7 @@ class Sessions:
             raise SessionError("session_group_limit")
         last = doc["last_run"]
         if last and last["status"] == "running":
+            # 同一实例仍在执行的运行会阻止新请求。遗留的 running 状态记为中断，保留未决调用。
             if last["owner"] == owner and not previous_run_finished:
                 raise SessionError("session_run_active")
             last["status"] = "interrupted"
@@ -267,11 +280,13 @@ class Sessions:
             doc["interruptions"].append({"run_id": last["run_id"], "status": last["status"],
                 "pending": last["pending"], "note": "Incomplete interaction; outcomes unknown. Never replay or infer success."})
         history = copy.deepcopy(doc)
+        # 只在模型可见的历史中替换依赖失效记忆的内容，保留原始交互供审计。
         if memory is not None:
             history, invalidated = memory.filter_history(history, project)
             refs = memory.dependencies(memory_refs, history)
             doc["memory_dependencies"][run_id] = refs
             if invalidated:
+                # 旧摘要和任务状态也可能引用失效条目，需要同时清空。
                 doc["summary"] = history["summary"] = empty_summary()
                 doc["state"] = None
                 doc["memory_invalidated_runs"] = sorted(set(doc["memory_invalidated_runs"]) | set(invalidated))
@@ -292,6 +307,7 @@ class Sessions:
             if type(group_seq) is not int or group_seq < 1:
                 raise SessionError("session_group_sequence")
             if group_seq <= len(doc["groups"]):
+                # 重复提交同一组时只确认已保存的内容，禁止用相同序号覆盖不同内容。
                 if doc["groups"][group_seq - 1] == group:
                     return doc, True
                 raise SessionError("session_group_conflict")
@@ -307,6 +323,7 @@ class Sessions:
                 if submitted != returned:
                     raise SessionError("session_pending_mismatch")
             doc["groups"].append(group)
+            # 追加整组反馈和清空 pending 在同一次写入中提交，避免只保存其中一项。
             doc["state"], last["pending"] = state, []
         if pending is not None:
             if last["status"] != "running":

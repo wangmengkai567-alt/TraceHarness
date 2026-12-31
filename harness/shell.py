@@ -12,6 +12,7 @@ from .workspace import ordinary, relative_name
 
 
 class ShellTools:
+    # run_command 经策略检查和必要的一次性审批后交给容器执行。
     def __init__(self, workspace, config, approve, emit, cancel, core=None, *, sandbox):
         self.workspace, self.config = str(workspace), config
         self.approve, self.emit, self.cancel = approve, emit, cancel
@@ -29,6 +30,7 @@ class ShellTools:
             ['command', 'timeout_seconds'])]
 
     def script_versions(self, command):
+        # 记录能静态识别的相对脚本路径及其版本，供审批后复核。动态展开的路径不在此范围内。
         versions = {}
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -38,7 +40,7 @@ class ShellTools:
             try:
                 relative_name(word)
             except FileError:
-                # Image files are immutable under the approved image ID; expansions are not static references.
+                # 跳过不符合工作副本相对路径规则的参数。
                 continue
             try:
                 path = ordinary(self.sandbox.workspace, word)
@@ -102,6 +104,7 @@ class ShellTools:
                            'output_bytes': self.config.max_output_chars // 2},
                 'rules_readonly': '/workspace/AGENTS.md' if self.sandbox.rules else None}
         if policy['decision'] == 'require_approval':
+            # 普通命令在审批后复核脚本版本。验收脚本由沙箱在挂载和启动前单独校验。
             decision = await self.approve(spec)
             if decision != 'approve':
                 return ToolResult(False, error='approval_' + decision)
@@ -111,6 +114,7 @@ class ShellTools:
             except (ValueError, OSError, FileError):
                 return ToolResult(False, error='approval_script_changed')
         else:
+            # 镜像检查期间路径可能失效或变成链接，自动放行前再次核对策略。
             if classify(command, self.sandbox.workspace) != policy:
                 return ToolResult(False, error='command_policy_changed')
             self.emit('command_auto_allowed', call_id=call.id, spec=spec)
@@ -129,6 +133,7 @@ class ShellTools:
                  'shell_command_failed' if data['exit_code'] != 0 else None)
         result = ToolResult(error is None, data=data, error=error, truncated=data['truncated'])
         while data['output'] and len(json.dumps(result.wire(), ensure_ascii=False)) > self.config.max_output_chars:
+            # 按序列化后的整条反馈计算字符数，仅缩短输出正文并保留截断标记。
             data['output'] = data['output'][:len(data['output']) // 2]
             data['truncated'] = True
             result = ToolResult(result.ok, data=data, error=result.error, truncated=True)

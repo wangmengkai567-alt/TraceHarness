@@ -9,6 +9,7 @@ from .files import FileError
 from .workspace import ordinary, relative_name
 
 VERSION = "1"
+# 自动放行时直接执行固定路径的程序，跳过 Shell 展开和 PATH 查找。
 BINARIES = {name: "/usr/bin/" + name for name in ("pwd", "ls", "cat", "head", "wc")}
 
 
@@ -37,8 +38,9 @@ def verification_command(command):
 
 
 def classify(command, root):
+    # 默认要求审批。只有程序、选项和路径都符合静态规则时才自动放行。
     decision = {"decision": "require_approval", "reason": "unrecognized_or_effectful_command", "rule_version": VERSION}
-    # Never interpret complex syntax as a trusted simple command.
+    # 先排除管道、重定向和变量展开，避免只审查复合命令中的一部分。
     if not re.fullmatch(r"[A-Za-z0-9_./ '" + '"' + r"\-]+", command):
         return decision
     try:
@@ -69,12 +71,12 @@ def classify(command, root):
             if name in {"cat", "wc"} and not paths:
                 return decision
         for value in paths:
+            # ls 可列目录，其他命令的路径参数必须指向工作副本内的普通文件。
             if value == "." and name == "ls":
                 continue
             path = ordinary(Path(root), value)
             if name != "ls" and not path.is_file():
                 return decision
-        # Execute a trusted absolute binary; a workspace program called ls is never trusted.
         return {"decision": "allow", "reason": "static_read_only", "rule_version": VERSION,
                 "argv": [BINARIES[name], *args]}
     except (ValueError, FileError, OSError):

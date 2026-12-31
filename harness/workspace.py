@@ -12,6 +12,7 @@ from .files import FileError, digest
 DIFF_BYTES = 256 * 1024
 INPUT_FILES = 1000
 INPUT_BYTES = 64 * 1024 * 1024
+# 输出可超过输入规模，结束扫描单独限制条目数、字节数、深度和耗时。
 SCAN_FILES = 10000
 SCAN_BYTES = 256 * 1024 * 1024
 SCAN_DEPTH = 32
@@ -20,6 +21,7 @@ EXCLUDED = {".git", ".venv", ".redis", ".memory", "runs", "__pycache__"}
 
 
 def relative_name(value):
+    # 输入统一采用正斜杠相对路径，拒绝越级、盘符和 Windows 保留名称等歧义写法。
     if (not isinstance(value, str) or not value or "\\" in value or ":" in value
             or "\0" in value or value.startswith("/")
             or any(ord(c) < 32 for c in value)
@@ -31,6 +33,7 @@ def relative_name(value):
 
 def ordinary(root, name):
     """Reject every link component, junction, special file and hard-link alias."""
+    # 逐级检查路径组件，避免漏掉指向工作副本内部的链接或目录联接。
     name = relative_name(name)
     path = root / name
     for part in (path, *path.parents):
@@ -52,6 +55,7 @@ def ordinary(root, name):
 
 
 def input_names(source, names, *, uploads=None):
+    # 根目录的 AGENTS.md 存在时自动纳入。显式输入也必须通过 .env 前缀和排除目录检查。
     if any(part.casefold() in {".redis", ".memory"} for part in source.resolve().parts):
         raise FileError("input_file_excluded")
     if not isinstance(names, list) or len(names) > INPUT_FILES:
@@ -95,6 +99,7 @@ def input_names(source, names, *, uploads=None):
 
 
 class Workspace:
+    # 工作副本与原目录隔离。普通输入的指纹用于比对产物，验收脚本的指纹单独用于执行前复核。
     def __init__(self, source, names, store, *, verification_scripts=(), uploads=None):
         self.store = store
         self.source = source
@@ -134,6 +139,7 @@ class Workspace:
             index = self.verifiers if private else self.baseline
             index[name] = {"sha256": digest(raw), "bytes": len(raw)}
             if name == "AGENTS.md":
+                # 另存规范快照，供容器只读挂载，防止命令改写本次运行所用的规则。
                 self.rules = store.directory / "rules.frozen"
                 self.rules.write_bytes(raw)
         self.manifest = {"source": str(source), "workspace": str(self.root),
@@ -146,6 +152,7 @@ class Workspace:
         self.store.emit("workspace_prepared", **self.manifest)
 
     def collect(self, stopped=True):
+        # 进程可能仍在写入时跳过扫描，避免把中间状态记作最终产物。
         seen, changes, errors = {}, [], []
         reserved = {os.path.normcase(name) for name in self.verifiers}
         started, total, count = time.monotonic(), 0, 0
@@ -173,7 +180,7 @@ class Workspace:
                             size = path.stat().st_size
                             if total + size > SCAN_BYTES:
                                 raise FileError("scan_byte_limit")
-                            # Stream hashing keeps the scan memory bounded even for large outputs.
+                            # 分块计算哈希，每块都核对实际读取量和耗时，避免文件增长绕过扫描上限。
                             h = hashlib.sha256()
                             size = 0
                             with path.open("rb") as stream:
@@ -193,6 +200,7 @@ class Workspace:
                                 "before_sha256": old["sha256"] if old else None,
                                 "sha256": value["sha256"], "bytes": value["bytes"]})
         if not errors:
+            # 只有扫描完整时才能判定删除，否则未发现的文件可能只是尚未遍历到。
             for name, old in self.baseline.items():
                 if name not in seen:
                     changes.append({"path": name, "change": "deleted", "before_sha256": old["sha256"],

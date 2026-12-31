@@ -14,11 +14,13 @@ SUMMARY_KINDS = {
 
 
 def empty_summary():
+    # 交互组从 1 开始编号，覆盖到 0 表示尚未压缩任何组。
     return {"version": 0, "covered_group_seq": 0, "text": ""}
 
 
 def summary_items(text, covered, max_chars):
     """Validate structure and references, not the truth of model-written claims."""
+    # 来源组号必须落在已覆盖范围内，同一条目不能重复引用同一组。
     if not isinstance(text, str) or len(text) > max_chars:
         raise ValueError("summary_length")
     body = json.loads(text)
@@ -37,6 +39,7 @@ def summary_items(text, covered, max_chars):
 
 
 def validate_summary(summary, group_count, max_chars):
+    # 每次提交至少多覆盖一组，因此版本号不会超过已覆盖的组数。
     if (not isinstance(summary, dict) or set(summary) != {"version", "covered_group_seq", "text"}
             or type(summary["version"]) is not int or type(summary["covered_group_seq"]) is not int):
         raise ValueError("summary_structure")
@@ -51,6 +54,7 @@ def validate_summary(summary, group_count, max_chars):
 
 
 def parse_summary(reply, previous, covered, max_chars):
+    # 覆盖终点由本次送入摘要的最后一组确定，模型必须原样返回。版本号由后端递增。
     try:
         if reply.tool_calls or reply.finish_reason != "stop":
             raise ValueError
@@ -67,6 +71,7 @@ def parse_summary(reply, previous, covered, max_chars):
 
 
 def summary_prompt(previous, groups, max_chars):
+    # 旧摘要与本次选中的完整交互组共同生成下一版累计摘要。
     end = groups[-1]["group_seq"]
     return [
         {"role": "system", "content":

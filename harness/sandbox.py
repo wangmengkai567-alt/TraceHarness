@@ -24,6 +24,7 @@ class SandboxError(Exception):
 
 
 class Sandbox:
+    # 每次命令调用使用独立容器，异常退出后可按持久化记录核对归属。
     def __init__(self, store, workspace, rules=None, *, verifiers=None):
         self.store, self.workspace, self.rules = store, Path(workspace), rules
         self.records = []
@@ -46,6 +47,7 @@ class Sandbox:
         return path
 
     async def call(self, *args, timeout=30, limit=262144, execution=False, audit=None):
+        # 宿主仅调用固定路径的 Docker CLI，模型命令交给容器内的进程执行。
         emit = self.store.emit if audit is None else audit
         result = await run_process([DOCKER, *args], self.store.directory, timeout, limit,
                                    lambda kind, **data: emit("docker_cli_" + kind, **data))
@@ -59,6 +61,7 @@ class Sandbox:
         self.store.emit("sandbox_state", **record)
 
     async def preflight(self):
+        # 确认 Docker 引擎运行在 Linux 模式，检查本地镜像的版本标签，后续按镜像 ID 创建容器。
         if self.blocked:
             raise TerminationUnconfirmed()
         if self.image:
@@ -77,6 +80,7 @@ class Sandbox:
         return self.image
 
     async def lookup(self, record, *, audit=None):
+        # 先按名称定位容器，再核对归属标签。创建时若已取得容器 ID，也必须匹配。
         result = await self.call("container", "ls", "-a", "--no-trunc", "--filter",
                                  "name=^/" + record["name"] + "$", "--format", "{{.ID}}", audit=audit)
         if result["exit_code"]:
@@ -97,6 +101,7 @@ class Sandbox:
         return info
 
     async def cleanup(self, record):
+        # 删除后再次查询。无法确认容器消失或无法保存清理记录时，阻止后续命令执行。
         audit_error = None
 
         def audit(kind, **data):
@@ -141,12 +146,13 @@ class Sandbox:
         verifier = self.verifier_path(script) if script else None
         number = len(self.records) + 1
         name = f"harness-{self.store.run_id}-{os.getpid()}-{number}"
-        # RunStore lives under a specific records root: the full directory distinguishes roots.
+        # 完整记录目录参与归属标签，区分不同 runs_dir 中可能相同的运行编号。
         labels = {"org.harness.project": PROJECT, "org.harness.run": self.store.run_id,
                   "org.harness.call": spec["call_id"], "org.harness.owner": str(self.store.directory.resolve())}
         record = {"name": name, "labels": labels, "id": None, "spec": spec}
         self.records.append(record)
         self.save(record, "creating")
+        # 创建前先写入名称和标签。即使未收到容器 ID，恢复时仍能核对归属。
         args = ["create", "--pull=never", "--name", name, "--network=none", "--read-only",
                 "--user", "10001:10001", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--cpus=1", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
@@ -171,7 +177,7 @@ class Sandbox:
                 raise SandboxError("invalid_container_id")
             record["id"] = identifier
             self.save(record, "created")
-            # Inspect actual daemon configuration before allowing the process to start.
+            # 启动前从 Docker 回读容器配置，核对镜像、资源限制、挂载目标和权限。
             info = await self.lookup(record)
             host = info["HostConfig"]
             mounts = info["Mounts"]
@@ -193,11 +199,12 @@ class Sandbox:
             if inspected["State"]["Running"] and not data["timed_out"]:
                 raise SandboxError("container_unexpectedly_running")
             data["exit_code"] = None if inspected["State"]["Running"] else inspected["State"]["ExitCode"]
+            # 命令退出码取自容器状态。超时后容器若仍在运行，退出码保持未知。
             data["oom_killed"] = inspected["State"].get("OOMKilled", False)
             data["container_id"] = identifier
             return data
         finally:
-            # Cleanup has its own deadline, independent of task cancellation and execution budget.
+            # 清理单独使用 Docker 调用时限。外层收到取消时，先等清理任务结束再传播取消。
             cleanup = asyncio.create_task(self.cleanup(record))
             try:
                 await asyncio.shield(cleanup)
@@ -214,6 +221,7 @@ async def recover(root, *, root_lock: RunRootLock | None = None):
 
 async def _recover(root):
     """Reconcile only recorded names with all ownership labels. Never resume commands."""
+    # 中断可能发生在创建和清理的任一阶段，只有已确认移除的记录可以跳过。
     from .store import RunStore, RUN_ID
     for folder in Path(root).iterdir():
         if (not RUN_ID.fullmatch(folder.name) or folder.is_symlink() or folder.is_junction()
@@ -228,7 +236,7 @@ async def _recover(root):
         pending = [record for record in data["containers"] if record["state"] != "removed"]
         if not pending:
             continue
-        # Reopen the evidence writer without allocating a new run or replaying its tools.
+        # 沿用原运行的事件序号写入清理记录，避免分配新的运行编号。
         store = object.__new__(RunStore)
         store.directory, store.run_id, store.secrets = folder, folder.name, ()
         events = (folder / "events.jsonl").read_bytes()

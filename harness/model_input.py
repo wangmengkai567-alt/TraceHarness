@@ -68,6 +68,7 @@ class ModelInput:
             return self.compose(turn, final_response_only, concise_recovery, summary)
 
         messages = compose()
+        # 达到阈值时尝试压缩。即使没有可压缩的组，最终请求也必须满足字符上限和窗口预算。
         input_tokens = counter.count(messages, schemas)
         if input_tokens >= config.compaction_threshold():
             await self.compact(turn, messages, schemas, compose, group_seq)
@@ -95,6 +96,7 @@ class ModelInput:
         calls, context, counter = self.calls, self.context, self.counter
         config, store = calls.config, calls.store
         sessions, session_id = self.sessions, self.session_id
+        # 生成摘要与回答共用模型调用预算。
         groups = context.compressible_groups(config.recent_history_turns)
         if not groups:
             return
@@ -129,6 +131,7 @@ class ModelInput:
             validate_summary(candidate, len(context.groups), config.max_summary_chars)
             candidate_messages = compose(candidate)
             after = request_chars(candidate_messages, schemas)
+            # 用同一组工具声明重建请求，字符数和预估 Token 数都必须下降。
             after_tokens = counter.count(candidate_messages, schemas)
             if after > config.max_input_chars:
                 raise Halt(Status.BUDGET_EXCEEDED, "summary_input_still_exceeded")
@@ -139,7 +142,7 @@ class ModelInput:
             if sessions:
                 await calls.controlled(sessions.save_summary(session_id, store.run_id, previous,
                     candidate, group_seq), 3, "summary_storage_timeout")
-            # Only a confirmed Redis commit advances the model-visible coverage.
+            # 有会话时先提交到 Redis，防止本地摘要的覆盖范围领先于持久化记录。
             context.summary = candidate
             store.write_json("summary.json", candidate)
             store.emit("summary_updated", **details, input_chars_after=after,

@@ -71,7 +71,8 @@ class Runner:
                   sessions=None, session_id=None,
                   session_owner=None, request_id=None, request_signature=None,
                   root_lock: RunRootLock | None = None, task_checks: list[dict] | None = None) -> dict:
-        # CLI/直接调用持锁到执行与清理结束；Web 借用服务生命周期内的同一把锁。
+        # workspace 是输入来源，准备完成后工具只使用本次运行的工作副本。
+        # CLI 和直接调用持锁到清理结束。Web 运行借用服务已持有的记录目录锁。
         with locked_run_root(Path(self.config.runs_dir), root_lock) as owner:
             if store is not None and store.directory.parent.resolve() != owner.root:
                 raise RunRootError("run_root_lock_mismatch")
@@ -137,6 +138,7 @@ class Runner:
 
         async def controlled(operation: Awaitable[T], timeout: float, code: str) -> T:
             # 同时等待操作完成和用户取消，并取“局部时限/剩余总时限”中较短的一个。
+            # 先检查取消和总时限，只有局部超时才使用传入的错误码。
             remaining = deadline - time.monotonic()
             job = asyncio.ensure_future(operation)
             cancelled = asyncio.create_task(cancel.wait())
@@ -167,6 +169,7 @@ class Runner:
             return await report.finish(status, reason, answer, stopped=not self.termination_unconfirmed)
 
         async def save_group(group):
+            # 先确认整组会话写入，再推进本地组号，避免后续请求引用未提交的交互。
             nonlocal group_seq
             if sessions:
                 _, duplicate = await controlled(sessions.update(session_id, store.run_id,
@@ -181,6 +184,7 @@ class Runner:
             # 第一阶段：加载规范快照、初始化计划记忆，并组合本次可用的工具。
             check()
             report.memory_entries = memory.retrieve(project, task)
+            # 这里先记录直接命中的条目。会话开始时还会合并从历史继承的版本依赖。
             memory_refs = [{key: entry[key] for key in ("id", "version", "scope")} for entry in report.memory_entries]
             if sessions:
                 doc, session_history = await controlled(sessions.begin(session_id, os.path.normcase(str(workspace)),
@@ -191,7 +195,7 @@ class Runner:
                 report.sessions = sessions
                 store.emit("session_loaded", session_id=session_id, group_count=group_seq,
                            recent_groups=config.recent_history_turns)
-                # This is an evidence snapshot only; subsequent loads always use Redis.
+                # session.json 供运行复盘使用，续聊所需的上下文从 Redis 读取。
                 store.write_json("session.json", sessions.public(doc))
                 memory_refs = doc["memory_dependencies"][store.run_id]
                 invalidated_runs = sorted(set(doc["memory_invalidated_runs"]) - set(session_history["memory_invalidated_runs"]))
@@ -294,7 +298,7 @@ class Runner:
                 dispatcher.require_budget(len(reply.tool_calls), "task")
                 group = [message]
                 if len(reply.tool_calls) > 1 and any(call.name == "ask_user" for call in reply.tool_calls):
-                    # Validate the whole batch before dispatching even its first operation.
+                    # 提问必须独占一轮。混合批次逐项返回拒绝结果，避免等待回答前已产生部分副作用。
                     dispatcher.count += len(reply.tool_calls)
                     store.emit("tool_batch_rejected", reason="ask_user_must_be_only_tool",
                                call_ids=ids)
@@ -341,6 +345,7 @@ class Runner:
                 if sessions:
                     if group_seq >= config.max_session_groups:
                         raise SessionError("session_group_limit")
+                    # 先把整批调用登记为结果未知。中断时保留未决记录，后续运行不能据此重放工具。
                     await controlled(sessions.update(session_id, store.run_id,
                         pending=[{"call_id": call.id, "name": call.name, "outcome": "unknown"} for call in reply.tool_calls]),
                         3, "session_timeout")
