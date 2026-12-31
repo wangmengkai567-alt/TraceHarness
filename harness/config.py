@@ -46,7 +46,7 @@ class Config:
     max_retries: int = 2  # 首次请求失败后最多再尝试几次。
     retry_base_seconds: float = 0.5  # 退避等待的基础秒数。
     # 字符、字节和 token 是不同预算：分别限制序列化内容、HTTP 响应和模型生成量。
-    max_input_chars: int = 256000  # 模型请求中消息和工具声明的序列化字符上限。
+    max_input_chars: int = 1024000  # 模型请求中消息和工具声明的序列化字符上限。
     max_output_chars: int = 16000  # 单条模型消息/工具反馈的序列化字符上限。
     max_response_bytes: int = 4194304  # 包含 SSE 分片元数据的模型 HTTP 响应体上限。
     max_completion_tokens: int = 4096  # 单次请求的模型生成 token 上限。
@@ -56,11 +56,11 @@ class Config:
     max_file_bytes: int = 65536  # 文件工具单次读取/写入的文件大小上限。
     max_rules_bytes: int = 16384  # 根目录 AGENTS.md 规范快照的大小上限。
     max_directory_entries: int = 200  # 列目录最多返回的条目数。
-    recent_history_turns: int = 4  # 摘要后保留的最近完整对话组数。
+    recent_history_turns: int = 6  # 摘要后保留的最近完整对话组数。
     max_summary_chars: int = 2000  # 累计摘要 JSON 的字符上限；与 token 用量分别计量。
     model_context_window: int = 1000000  # 当前 Qwen3.8-Flash 官方窗口；更换模型时显式配置。
     tokenizer_encoding: str = "o200k_base"  # Qwen 官方建议的请求前估算编码，不等于服务端精确用量。
-    auto_compact_token_limit: int | None = 32000  # 设为 None 时仅按窗口比例触发。
+    auto_compact_token_limit: int | None = 128000  # 设为 None 时仅按窗口比例触发。
     max_state_chars: int = 16000  # 单次更新计划/记忆的参数字符串长度上限。
     # 全程工具次数、模型格式修复次数、连续相同失败及独立验收的次数上限。
     max_tool_calls: int = 64  # 包含验收命令在内的工具分发总次数上限。

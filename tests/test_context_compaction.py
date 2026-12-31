@@ -254,7 +254,7 @@ class CompactionRunnerTests(unittest.IsolatedAsyncioTestCase):
 class TokenBudgetTests(unittest.TestCase):
     def test_threshold_is_token_based_and_clamped_to_model_window(self):
         default = Config(model="test", base_url="https://test.invalid/v1")
-        self.assertEqual(default.compaction_threshold(), 32000)
+        self.assertEqual(default.compaction_threshold(), 128000)
         config = replace(default, model_context_window=10000, auto_compact_token_limit=9500)
         config.validate()
         self.assertEqual(config.compaction_threshold(), 7000)

@@ -169,6 +169,30 @@ class TaskContext:
         return fixed + current + self.notices
 
 
+def historical_feedback(name, message):
+    """只精简发给模型的历史网页证据，保留工具调用配对及原始会话记录。"""
+    if name not in {"web_search", "read_webpage"}:
+        return message
+    result = json.loads(message["content"])
+    data = result.get("data")
+    if not result.get("ok") or not isinstance(data, dict):
+        return message
+    changed = False
+    if name == "web_search" and data.get("kind") == "search_snippets":
+        for row in data["results"]:
+            if len(row["snippet"]) > 120:
+                row["snippet"] = row["snippet"][:120] + "…"
+                changed = True
+    elif name == "read_webpage" and len(data.get("content", "")) > 480:
+        data["content"] = data["content"][:480]
+        data["excerpt_end_offset"] = data["offset"] + len(data["content"])
+        changed = True
+    if not changed:
+        return message
+    result.update(truncated=True, historical_excerpt=True)
+    return {**message, "content": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}
+
+
 def history_messages(groups, summary, run_id=None):
     fixed = []
     if summary["version"]:
@@ -182,8 +206,11 @@ def history_messages(groups, summary, run_id=None):
         if group["run_id"] == run_id:
             current.extend(group["messages"])
         else:
+            assistant, *feedback = group["messages"]
             fixed.extend([{"role": "user", "content": "Historical run " + group["run_id"]
-                + ", group " + str(group["group_seq"]) + ": " + group["task"]}] + group["messages"])
+                + ", group " + str(group["group_seq"]) + ": " + group["task"]}, assistant])
+            for call, message in zip(assistant.get("tool_calls", []), feedback, strict=True):
+                fixed.append(historical_feedback(call["function"]["name"], message))
     return fixed, current
 
 

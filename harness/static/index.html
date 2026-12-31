@@ -8,6 +8,7 @@
   <script src="/review.js" defer></script>
   <script src="/settings.js" defer></script>
   <script src="/workspaces.js" defer></script>
+  <script src="/sidebar.js" defer></script>
   <script src="/conversation.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -27,13 +28,16 @@
       </g><circle cx="24" cy="24" r="4.4" fill="#fa936a"/>
   </symbol></svg>
   <header class="app-header">
+    <button type="button" class="icon-button" id="toggle-sidebar" aria-controls="sidebar" aria-label="切换侧边栏" title="切换侧边栏">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 4v16M6 8h1m-1 4h1"/></svg>
+    </button>
     <a class="brand" id="home" href="/" aria-label="Harness Studio 首页">
       <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true"><use href="#studio-mark"/></svg>
       <strong>Harness Studio</strong>
     </a>
     <nav aria-label="主导航" class="main-nav">
       <a id="nav-studio" href="/" aria-current="page">问答</a>
-      <a id="nav-history" href="/?view=history">历史记录</a>
+      <a id="nav-history" href="/?view=history">运行记录</a>
     </nav>
     <div class="header-meta">
       <button id="model-settings" type="button" class="nav-tool" title="模型配置" aria-label="模型配置" aria-haspopup="dialog">
@@ -47,6 +51,39 @@
       <button type="button" id="reset-task" class="primary">＋ 新对话</button>
     </div>
   </header>
+  <button id="sidebar-shade" type="button" aria-label="关闭侧边栏" tabindex="-1"></button>
+  <aside id="sidebar" aria-label="工作空间与对话" hidden>
+    <div class="thread-search">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>
+      <input id="thread-search" type="search" placeholder="搜索对话" aria-label="搜索对话">
+    </div>
+    <div class="section-heading">
+      <h2>工作空间</h2>
+      <button id="add-workspace" class="icon-button" aria-label="添加工作空间" title="添加工作空间" aria-haspopup="dialog">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v5M3 7h9M3 7v11a2 2 0 0 0 2 2h7m6-6v8m-4-4h8"/></svg>
+      </button>
+    </div>
+    <div id="thread-groups"></div>
+  </aside>
+  <dialog id="add-space-dialog" aria-labelledby="add-space-title">
+    <div class="section-heading"><h2 id="add-space-title">添加工作空间</h2><button class="icon-button close-x" id="cancel-space" aria-label="关闭">×</button></div>
+    <button type="button" id="side-browse" class="outline full">选择本地文件夹</button>
+    <button type="button" id="side-create" class="primary full">新建工作空间</button>
+  </dialog>
+  <dialog id="thread-dialog" aria-labelledby="thread-title">
+    <form id="thread-form">
+      <h2 id="thread-title">管理对话</h2>
+      <label for="thread-name">对话名称</label>
+      <input id="thread-name" maxlength="100" autocomplete="off" required>
+      <p id="thread-note" class="muted"></p>
+      <p id="thread-error" class="error-banner" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="delete-thread" type="button" class="text-button">删除对话</button>
+        <button id="cancel-thread" type="button" class="outline">取消</button>
+        <button id="save-thread" type="submit" class="primary">保存</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="models-dialog" aria-labelledby="models-title">
     <div class="section-heading">
       <h2 id="models-title">模型配置</h2>
@@ -101,6 +138,7 @@
       <h1>今天想<span>聊点什么？</span></h1>
     </div>
     <div id="conversation">
+      <div id="prior-turns" aria-label="此前问答"></div>
       <section id="result-header" hidden>
         <div class="question-heading">
           <h1 id="result-heading"></h1>
@@ -139,7 +177,7 @@
       </section>
       <div id="tabs-holder">
         <div id="tabs" class="tabs" role="tablist" hidden aria-label="任务结果视图">
-            <button id="tab-answer" type="button" role="tab" aria-selected="true" aria-controls="panel-answer" data-tab="answer"><span>← 回答</span></button>
+            <button id="tab-answer" type="button" role="tab" aria-selected="true" aria-controls="panel-answer" data-tab="answer"><span>← 对话</span></button>
             <button id="tab-review" type="button" role="tab" aria-selected="false" aria-controls="panel-review" data-tab="review" tabindex="-1">运行分析</button>
             <button id="tab-files" type="button" role="tab" aria-selected="false" aria-controls="panel-files" data-tab="files" tabindex="-1"><span>产物</span> <span id="file-count">0</span></button>
             <button id="tab-progress" type="button" role="tab" aria-selected="false" aria-controls="panel-progress" data-tab="progress" tabindex="-1">计划与日志</button>
@@ -346,12 +384,13 @@
   </dialog>
   <main id="history-page" class="management-page" hidden>
     <div class="page-heading">
-      <div class="actions"><h1>历史记录</h1><span id="history-count" class="count" role="status"></span></div>
+      <div class="actions"><h1>运行记录</h1><span id="history-count" class="count" role="status"></span></div>
       <button id="manage-history" type="button" class="outline">批量管理</button>
     </div>
     <section class="card history-card" aria-label="运行记录">
       <div class="history-tools">
         <input type="search" id="history-search" placeholder="搜索任务、编号、模型或状态" aria-label="搜索任务记录">
+        <select id="history-workspace" aria-label="按工作空间筛选"><option value="">全部工作空间</option></select>
         <select id="history-filter" aria-label="按状态筛选">
           <option value="">全部状态</option>
           <option value="active">运行中</option>
@@ -372,7 +411,7 @@
   <dialog id="delete-dialog" aria-labelledby="delete-title">
     <h2 id="delete-title"></h2>
     <p id="delete-preview"></p>
-    <p class="muted">所选记录的回答、日志、工作副本和生成文件将永久删除。原始文件、长期记忆及会话上下文保留。</p>
+    <p class="muted" id="delete-description"></p>
     <p id="delete-error" role="alert" hidden></p>
     <div class="actions">
       <button class="outline" id="cancel-delete" autofocus>取消</button>

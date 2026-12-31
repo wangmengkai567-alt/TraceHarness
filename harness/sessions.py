@@ -177,6 +177,18 @@ class Sessions:
             raise SessionError("session_missing_or_expired")
         return self.decode(raw, identifier), raw
 
+    async def remove(self, identifier, project):
+        # 复用会话的原子版本核对和 TTL 写入，清空内容并让键立即到期。
+        key = self.key(identifier)
+        raw = await self.command("get", key)
+        if raw is None:
+            return
+        doc = self.decode(raw, identifier)
+        if doc["project"] != project:
+            raise SessionError("session_project_mismatch")
+        if await self.command("eval", CAS, 1, key, raw, b"", 1) == 0:
+            raise SessionError("session_update_conflict")
+
     async def write(self, previous, doc):
         updated = copy.deepcopy(doc)
         now = datetime.now(timezone.utc)

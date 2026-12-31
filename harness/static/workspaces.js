@@ -1,12 +1,11 @@
 "use strict";
 
-function bindWorkspaces({workspace_root: root, home, drives}) {
+function bindWorkspaces({workspace_root: root, home, drives, workspaces}) {
   const dialog = $("workspace-picker"), menu = $("workspace-menu");
   const path = $("picker-path"), name = $("picker-name"), folders = $("picker-folders");
   const separator = root.includes("\\") ? "\\" : "/";
   const title = value => value.split(separator).at(-1) || value;
   const child = (parent, leaf) => parent + (parent.endsWith(separator) ? "" : separator) + leaf;
-  const storage = "harness.workspaces:" + workspaceKey(defaultWorkspace);
   const errors = {
     invalid_workspace_name: "请输入有效的文件夹名称，不能包含路径分隔符、保留名或末尾的点。",
     workspace_name_taken: "名称已存在，请换一个名称，或从本地文件夹中选择已有目录。",
@@ -18,14 +17,9 @@ function bindWorkspaces({workspace_root: root, home, drives}) {
     workspace_private_directory: "不能选择内部数据目录。",
     session_compacting: "正在压缩会话，请稍后再试。"
   };
-  let recent = [], creating = false, busy = false, browseVersion = 0;
-  try {
-    const saved = JSON.parse(localStorage.getItem(storage) || "[]");
-    if (Array.isArray(saved)) recent = saved.filter(item => typeof item === "string" && item).slice(0, 10);
-  } catch {
-    feedback("无法读取此浏览器的最近工作空间。");
-  }
+  let recent = workspaces, creating = false, busy = false, browseVersion = 0;
   function feedback(message = "") {
+    if (!dialog.open && !$("chat-settings").open) return error(message);
     const target = dialog.open ? $("picker-error") : $("workspace-error");
     target.hidden = !message;
     target.textContent = message;
@@ -46,7 +40,7 @@ function bindWorkspaces({workspace_root: root, home, drives}) {
     const list = $("workspace-list");
     list.replaceChildren();
     const seen = new Set([workspaceKey(current)]);
-    for (const value of [defaultWorkspace, ...recent]) {
+    for (const value of [defaultWorkspace, ...recent.slice(0, 10)]) {
       if (seen.has(workspaceKey(value))) continue;
       seen.add(workspaceKey(value));
       const row = button("", "workspace-info", () => choose(value));
@@ -57,11 +51,13 @@ function bindWorkspaces({workspace_root: root, home, drives}) {
     if (!list.childElementCount) list.append(node("p", "muted", "选择或新建后，可在这里切换最近使用的工作空间。"));
     menu.open = false;
   }
-  async function choose(value) {
+  async function choose(value, newChat = false) {
     if (busy || posting) return;
-    if (workspaceInputs().length && (creating || workspaceKey(value) !== workspaceKey($("workspace").value))
+    if (newChat && !canReplaceDraft()) return;
+    if (!newChat && workspaceInputs().length && (creating || workspaceKey(value) !== workspaceKey($("workspace").value))
         && !window.confirm("切换将清除旧工作空间的文件相对路径，保留草稿和本地附件。继续吗？")) return;
     busy = true;
+    $("sidebar").inert = true;
     $("chat-settings").inert = true;
     $("picker-form").inert = true;
     feedback();
@@ -69,22 +65,22 @@ function bindWorkspaces({workspace_root: root, home, drives}) {
       const result = creating ? await api("/api/workspaces/create", {name: value})
         : await api("/api/workspaces/select", {path: value});
       const next = result.path;
-      recent = [next, ...recent.filter(item => workspaceKey(item) !== workspaceKey(next))].slice(0, 10);
+      recent = [next, ...recent.filter(item => workspaceKey(item) !== workspaceKey(next))];
       if (dialog.open) dialog.close();
       feedback();
-      if (workspaceKey(next) !== workspaceKey($("workspace").value)) {
+      if (newChat) clearDraft();
+      if (newChat || workspaceKey(next) !== workspaceKey($("workspace").value)) {
         setWorkspace(next);
         $("workspace").dispatchEvent(new Event("input"));
       }
-      try {
-        localStorage.setItem(storage, JSON.stringify(recent));
-      } catch {
-        feedback("已选择工作空间，但浏览器未能保存最近使用记录。");
-      }
+      sidebar.update(recent);
+      sidebar.closeDrawer();
+      if (!$("chat-settings").open) $("task").focus();
     } catch (e) {
       feedback(errors[e.message] || "工作空间操作失败，请检查服务状态。");
     } finally {
       busy = false;
+      $("sidebar").inert = false;
       $("chat-settings").inert = false;
       $("picker-form").inert = false;
     }
@@ -170,5 +166,10 @@ function bindWorkspaces({workspace_root: root, home, drives}) {
     event.preventDefault();
     choose((creating ? name : path).value.trim());
   });
-  return {initial: recent[0] || defaultWorkspace, render};
+  function sync(paths) {
+    if (pretty(paths) === pretty(recent)) return;
+    recent = paths;
+    render($("workspace").value);
+  }
+  return {initial: recent[0] || defaultWorkspace, render, sync, open, choose};
 }

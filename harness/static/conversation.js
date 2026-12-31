@@ -141,7 +141,7 @@ function createConversation() {
         operation("模型请求未完成", reasons[data.code] || data.code, "failed");
       } else {
         const content = data.message?.content;
-        if (content?.trim()) {
+        if (content?.trim() && content !== snapshot?.result?.answer) {
           const row = node("div");
           renderMarkdown(row, content);
           turns.append(row);
@@ -246,6 +246,7 @@ function createConversation() {
       follow();
       live = false;
       disconnect();
+      if (lastText && lastText.content === value.result?.answer) lastText.row.hidden = true;
       status.hidden = draft.hidden = true;
       if (value.result && artifactRun !== value.run_id) {
         artifactRun = value.run_id;
@@ -315,7 +316,8 @@ function createMeter() {
     $("last-measurement").hidden = !valid;
     text("active-threshold", "当前模型窗口 " + Number(model.window).toLocaleString() +
       " Token，自动压缩阈值 " + Number(model.threshold).toLocaleString() + " Token。");
-    text("meter-caption", valid ? "本次任务最近一次请求的估算输入量，包含提示词和工具定义。" :
+    text("meter-caption", valid ? "以下为该轮最后一次请求的估算输入量，包含提示词和工具定义。" +
+      (data.threshold_tokens !== Number(model.threshold) ? "该轮使用的是当时的压缩阈值。" : "") :
       selected ? "此记录暂无模型输入计量。" : "发送问题后可查看窗口占用量。");
     if (valid) {
       text("window-remaining", "剩余约 " + Math.max(0, limit - count).toLocaleString() + " Token");
@@ -350,12 +352,12 @@ function createMeter() {
     update();
     summary(info.summary);
     const retained = info.group_count - info.summary.covered_group_seq;
-    text("history-usage", "历史消息约 " + info.history_tokens.toLocaleString() + " Token · " + retained + " 组原文");
+    text("history-usage", "追问时带入约 " + info.history_tokens.toLocaleString() + " Token · " + retained + " 组未摘要交互");
     const blocked = info.busy || activeStatuses.has(snapshot?.status) || runs.some(row => activeStatuses.has(row.status));
     $("compress").disabled = blocked || !info.eligible;
     text("compress-note", blocked ? messages.session_run_active : info.eligible ?
-      "将用当前模型压缩较早的 " + info.eligible + " 组，保留最近 " + info.recent + " 组原文。会产生一次模型请求，可能收费，历史记录不删除。" :
-      "最近 " + info.recent + " 组完整交互会保留原文，暂无可压缩的历史。");
+      "将用当前模型压缩较早的 " + info.eligible + " 组，保留最近 " + info.recent + " 组。会产生一次模型请求，可能收费。运行记录保留原文。" :
+      "保留最近 " + info.recent + " 组交互，暂无可压缩的历史。历史网页内容按摘录计入。");
   }
   function feedback(message, failed) {
     $("compress-result").hidden = !message;

@@ -8,7 +8,7 @@ let lastRulesContent = null;
 let currentSession = null, resumeId = null, pendingRunRequest = null;
 let defaultWorkspace = "", questionExpanded = false;
 const attachments = new Map();
-let inputLimits, conversation, meter, workspacePicker;
+let inputLimits, conversation, meter, workspacePicker, sidebar;
 let editingMemory = null, memoryBusy = false, memoryGeneration = 0;
 let lastReportKey = "";
 let displayedLogs = 0, observedTurn = 0, lastAnswerKey = "", lastPlanKey = "", lastHistoryKey = "", prefilledRun = "", formDirty = false;
@@ -104,7 +104,7 @@ async function api(path, body, files) {
   return value;
 }
 let currentPage = "studio";
-const pages = {studio: "问答", history: "历史记录", memory: "长期记忆"};
+const pages = {studio: "问答", history: "运行记录", memory: "长期记忆"};
 
 function pagePath(page, run) {
   const query = page === "studio" ? "" : "?view=" + page;
@@ -115,6 +115,7 @@ function pageFromLocation() {
   return Object.hasOwn(pages, view) ? view : "studio";
 }
 function showPage(page) {
+  sidebar?.closeDrawer();
   currentPage = page;
   document.title = pages[page] + " · Harness Studio";
   $("studio").hidden = page !== "studio";
@@ -126,11 +127,16 @@ function showPage(page) {
   }
   if (page === "memory") refreshMemoryPage();
   controls();
-  window.scrollTo(0, 0);
+  if (page === "studio" && snapshot && activeTab === "answer") $("result-header").scrollIntoView();
+  else window.scrollTo(0, 0);
   if (page === "history" && window.matchMedia("(pointer: fine)").matches) $("history-search").focus({preventScroll: true});
 }
 function navigate(page, run = selected) {
   if (posting || (page === currentPage && run === selected)) return;
+  if (run && run !== selected) {
+    if (!canReplaceDraft()) return;
+    clearDraft();
+  }
   window.history.pushState(null, "", pagePath(page, run));
   if (run !== selected) select(run);
   showPage(page);
@@ -147,7 +153,7 @@ function bindNavigation() {
   window.addEventListener("popstate", () => {
     const run = location.hash.slice(1);
     const page = pageFromLocation();
-    if (run !== selected) select(validRunId(run) ? run : "", page);
+    if (run !== selected) sidebar.restore(validRunId(run) ? run : "", page);
     showPage(page);
   });
   $("return-run").addEventListener("click", () => navigate("studio", $("return-run").dataset.run));
@@ -182,6 +188,7 @@ function controls() {
   $("demo").disabled = posting || active;
   $("reset-task").disabled = posting;
   $("workspace-options").inert = posting;
+  $("sidebar").inert = posting;
   $("recent-runs").inert = posting;
   $("cancel").hidden = !snapshot || !activeStatuses.has(snapshot.status);
   $("cancel").disabled = posting || !snapshot || !activeStatuses.has(snapshot.status) || snapshot.finalizing || snapshot.status === "cancelling";
@@ -267,6 +274,7 @@ function setWorkspace(value) {
   if (workspaceKey($("workspace").value) === workspaceKey(value)) return;
   $("workspace").value = value;
   workspacePicker?.render(value);
+  sidebar?.update();
   $("memory-global-consent").checked = false;
   invalidateMemoryScope();
 }
@@ -583,6 +591,7 @@ $("outcome-summary").addEventListener("click", () => setTab("review", true));
 $("show-files").addEventListener("click", () => setTab("files", true));
 $("history-search").addEventListener("input", renderHistory);
 $("history-filter").addEventListener("change", renderHistory);
+$("history-workspace").addEventListener("change", renderHistory);
 function hasDraft() {
   return Boolean($("task").value || checkRows.length || $("input-files").value || attachments.size);
 }
@@ -633,6 +642,7 @@ $("edit-question").addEventListener("click", () => {
 
 function setTab(name, focus = false) {
   if (!tabs.includes(name)) return;
+  if (name === "answer" && activeTab !== "answer" && sidebar?.backToChat()) return;
   activeTab = name;
   $("studio").dataset.view = name;
   if (name !== "answer" || focus) window.scrollTo?.(0, 0);
@@ -642,7 +652,11 @@ function setTab(name, focus = false) {
     $("panel-" + key).hidden = key !== name;
   }
   if (focus && name !== "answer") $("tab-" + name).focus();
-  if (name === "answer" && snapshot) $("open-review").focus({preventScroll: true});
+  if (name === "answer" && snapshot) {
+    $("open-review").focus({preventScroll: true});
+    $("result-header").scrollIntoView?.();
+    sidebar?.show(snapshot);
+  }
   if (name === "progress" && $("follow-logs").checked) $("logs").scrollTop = $("logs").scrollHeight;
 }
 function inlineContent(target, value) {
@@ -768,7 +782,7 @@ function renderQuestion(metadata) {
 $("expand-question").addEventListener("click", () => {
   questionExpanded = !questionExpanded;
   renderQuestion(snapshot.metadata);
-  if (!questionExpanded) window.scrollTo?.(0, 0);
+  if (!questionExpanded) $("result-header").scrollIntoView();
 });
 function render(value) {
   snapshot = value;
@@ -974,6 +988,7 @@ function render(value) {
       text("session-state", resumeId ? "发送后将接续这条记录所属的会话。" : "这条记录没有可续接的会话，发送将开始新对话。");
     }
   }
+  sidebar?.show(value);
   controls();
 }
 function eventHint(event) {
@@ -1080,20 +1095,24 @@ function displayRunId(value) {
   return value.length <= 16 ? value : value.slice(0, 8) + "…" + value.slice(-6);
 }
 const historySelection = new Set();
-let managing = false, visibleRecords = [], deleting = [], historyGeneration = 0;
+let managing = false, visibleRecords = [], deleting = [], deletingSession = null, historyGeneration = 0;
 function updateSelection() {
   $("batch-tools").hidden = !managing;
   text("manage-history", managing ? "完成" : "批量管理");
   $("select-history").disabled = !visibleRecords.length;
   $("select-history").checked = !!visibleRecords.length && visibleRecords.length === historySelection.size;
   $("select-history").indeterminate = historySelection.size > 0 && historySelection.size < visibleRecords.length;
-  $("delete-selection").disabled = !historySelection.size;
-  text("delete-selection", historySelection.size ? "删除所选（" + historySelection.size + "）" : "删除所选");
+  $("delete-selection").disabled = !historySelection.size || historySelection.size > 100;
+  text("delete-selection", historySelection.size > 100 ? "一次最多删除 100 条" :
+    historySelection.size ? "删除所选（" + historySelection.size + "）" : "删除所选");
 }
-function confirmDelete(ids) {
+function confirmDelete(ids, session = null) {
   if (!ids.length || posting) return;
   deleting = ids;
-  text("delete-title", "永久删除 " + ids.length + " 条历史记录？");
+  deletingSession = session;
+  text("delete-title", session ? "删除对话及全部 " + ids.length + " 次运行？" : "永久删除 " + ids.length + " 条运行记录？");
+  text("delete-description", "所选记录的回答、日志、工作副本和生成文件将永久删除。" +
+    (session ? "会话上下文也会被删除。原始文件和长期记忆保留。" : "原始文件、长期记忆及会话上下文保留。"));
   const records = runs.filter(row => ids.includes(row.run_id));
   text("delete-preview", records.slice(0, 3).map(row => clipped(row.task.trim() || row.run_id, 56)).join("\n")
     + (ids.length > 3 ? "\n另有 " + (ids.length - 3) + " 条记录" : ""));
@@ -1120,19 +1139,23 @@ $("confirm-delete").addEventListener("click", async () => {
   posting = true; controls();
   $("confirm-delete").disabled = $("cancel-delete").disabled = true;
   try {
-    const {deleted} = await api("/api/history/delete", {ids: deleting});
+    const url = deletingSession ? "/api/sessions/" + deletingSession + "/delete" : "/api/history/delete";
+    const {deleted} = await api(url, {ids: deleting});
     historyGeneration++;
     runs = runs.filter(row => !deleted.includes(row.run_id));
     historySelection.clear();
     managing = false;
     if (deleted.includes(selected)) select("", currentPage);
+    sidebar?.update();
+    if (snapshot) sidebar?.show(snapshot);
     renderHistory();
     $("delete-dialog").close();
-    text("history-notice", "已删除 " + deleted.length + " 条历史记录。");
+    text("history-notice", "已删除 " + deleted.length + " 条运行记录。");
     $("history-notice").hidden = false;
     deleting = [];
   } catch (e) {
-    text("delete-error", e.message === "run_delete_blocked" ? "任务正在运行或清理尚未完成，无法删除。" :
+    text("delete-error", e.message === "conversation_changed" ? "对话已更新，请取消并重新核对要删除的内容。" :
+      e.message === "run_delete_blocked" ? "任务正在运行或清理尚未完成，无法删除。" :
       "未能确认全部删除，请刷新列表核对。");
     $("delete-error").hidden = false;
   } finally {
@@ -1144,16 +1167,18 @@ $("confirm-delete").addEventListener("click", async () => {
 function renderHistory() {
   const query = ($("history-search").value || "").trim().toLowerCase();
   const filter = $("history-filter").value;
-  const historyKey = pretty([runs, selected, query, filter, managing]);
+  const workspace = $("history-workspace").value;
+  const historyKey = pretty([runs, selected, query, filter, workspace, managing]);
   if (historyKey === lastHistoryKey) return;
   lastHistoryKey = historyKey;
   const recent = $("recent-runs");
   recent.replaceChildren();
   const matches = runs.filter(run => {
+    if (workspace && workspaceKey(run.workspace || "") !== workspace) return false;
     if (filter === "active" && !activeStatuses.has(run.status)) return false;
     if (filter === "failed" && !["failed", "interrupted", "budget_exceeded", "verification_failed"].includes(run.status)) return false;
     if (filter && !["active", "failed"].includes(filter) && run.status !== filter) return false;
-    return [run.run_id, run.task, run.model, statuses[run.status]].join(" ").toLowerCase().includes(query);
+    return [run.run_id, run.task, run.model, run.workspace, statuses[run.status]].join(" ").toLowerCase().includes(query);
   });
   const baseline = $("baseline"), previous = baseline.value;
   const prompt = node("option", "", "选择基准运行"); prompt.value = ""; baseline.replaceChildren(prompt);
@@ -1190,13 +1215,18 @@ function renderHistory() {
     const button = node("button", "recent-run"); button.type = "button"; button.setAttribute("aria-current", String(run.run_id === selected));
     const detail = node("span", "recent-run-text");
     const time = run.started_at && new Date(run.started_at).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
-    const metadata = [time, run.model, displayRunId(run.run_id)].filter(Boolean);
+    const folder = run.workspace?.split(/[\\/]/).at(-1) || run.workspace;
+    const metadata = [time, folder, run.model, duration(run.elapsed_seconds), tokenText(run) + " Token",
+      displayRunId(run.run_id)].filter(Boolean);
     detail.append(node("strong", "", run.task || "未命名任务"), node("small", "", metadata.join(" · ")));
     const state = node("span", "status-badge", statuses[run.status] || run.status);
     state.dataset.status = run.status;
     button.append(detail, state);
-    button.title = run.task;
-    button.addEventListener("click", () => navigate("studio", run.run_id));
+    button.title = [run.task, run.workspace].filter(Boolean).join("\n");
+    button.addEventListener("click", () => {
+      navigate("studio", run.run_id);
+      if (selected === run.run_id && currentPage === "studio") setTab("review", true);
+    });
     row.append(button);
     if (!managing && !active) {
       const trash = node("button", "icon-button trash");
@@ -1216,7 +1246,11 @@ async function loadHistory() {
   const generation = historyGeneration;
   const value = await api("/api/runs");
   if (generation !== historyGeneration) return;
-  runs = value.runs; renderHistory(); controls();
+  runs = value.runs;
+  workspacePicker?.sync(value.workspaces);
+  sidebar?.update(value.workspaces, value.titles);
+  if (snapshot) sidebar?.show(snapshot);
+  renderHistory(); controls();
 }
 async function poll() {
   if (loading) return;
@@ -1250,14 +1284,20 @@ async function poll() {
     if (generation !== epoch) return;
     if (e.message === "run_not_found" && run) {
       select("", currentPage);
-      error("这条历史记录已删除或不存在，可以直接开始新对话。");
+      error("这条运行记录已删除或不存在，可以直接开始新对话。");
     } else error("读取失败：" + e.message + "。请检查服务状态或刷新页面；不会自动重新提交任务。");
   }
   finally { loading = false; }
 }
-function select(run, page = "studio") {
+function select(run, page = "studio", sessionId = null) {
+  activeTab = "answer";
+  const row = runs.find(item => item.run_id === run);
+  const nextSession = sessionId || row?.session_id;
+  const continuing = nextSession && nextSession === (currentSession?.session_id || resumeId);
+  sidebar?.reset(nextSession, sessionId && continuing ? snapshot : null);
   currentSession = null;
-  resumeId = null;
+  resumeId = (continuing || !formDirty) && nextSession ? nextSession : null;
+  if (!formDirty && row?.workspace) setWorkspace(row.workspace);
   prefilledRun = "";
   questionExpanded = false;
   pendingRunRequest = null;
@@ -1298,8 +1338,9 @@ function select(run, page = "studio") {
   emptyAnswer(run ? "正在读取运行记录" : "让想法成为结果", run ? "正在恢复本次回答与执行轨迹。" : "填写任务目标，或选择一个示例开始。");
   window.history.replaceState(null, "", pagePath(page, run));
   for (const name of Object.keys(pages)) $("nav-" + name).href = pagePath(name, run);
+  sidebar?.update();
   renderHistory(); setTab("answer");
-  window.scrollTo?.(0, 0);
+  if (!sessionId || !continuing) window.scrollTo?.(0, 0);
   error(); controls(); return poll();
 }
 async function submit(mode) {
@@ -1328,7 +1369,7 @@ async function submit(mode) {
     nextHistory = 0;
     if (currentPage !== "studio") showPage("studio");
     if (selected) window.history.pushState(null, "", pagePath("studio", value.run_id));
-    select(value.run_id);
+    select(value.run_id, "studio", body.session_id);
   } catch (e) {
     if (generation !== epoch) return;
     if (e.message === "invalid_task_checks") {
@@ -1342,7 +1383,7 @@ async function submit(mode) {
       error("这段对话已过期。要保留输入并独立提问，请在「选项」中选择「新建会话」。");
     } else if (e.message === "workspace_must_exist") {
       error("工作文件夹不存在，请在「选项」中重新选择工作空间。");
-    } else error(reasons[e.message] || "提交失败：" + e.message + "。可在历史记录中核对是否已启动。");
+    } else error(reasons[e.message] || "提交失败：" + e.message + "。可在运行记录中核对是否已启动。");
   }
   finally { posting = false; controls(); }
 }
@@ -1429,7 +1470,7 @@ $("workspace").addEventListener("input", () => {
   $("input-files").value = "";
   countInputs();
   formDirty = hasDraft();
-  if (selected) navigate("studio", "");
+  if (selected || currentPage !== "studio") navigate("studio", "");
   else {
     currentSession = resumeId = pendingRunRequest = null;
     meter?.reset();
@@ -1485,12 +1526,13 @@ async function boot() {
     defaultWorkspace = session.default_workspace;
     workspacePicker = bindWorkspaces(session);
     setWorkspace(workspacePicker.initial);
+    sidebar = bindSidebar();
     text("network-notice", session.network_available ? "联网已启用：搜索词和待读网址会发送给 Tavily，模型可在预算内自动调用。" :
       session.network_enabled ? "联网不可用：尚未配置 Tavily 密钥。" : "联网默认关闭；启用后搜索词和待读网址会发送给 Tavily。");
     const page = pageFromLocation();
     const run = location.hash.slice(1);
     await loadHistory(); nextHistory = Date.now() + 3000;
-    await select(validRunId(run) ? run : (runs.find(r => activeStatuses.has(r.status))?.run_id || ""), page);
+    await sidebar.restore(validRunId(run) ? run : (runs.find(r => activeStatuses.has(r.status))?.run_id || ""), page);
     bindNavigation();
     showPage(page);
     if (session.process_control_blocked) error("遗留容器清理未确认，新任务已阻止；请核查运行记录中的 sandbox.json。");

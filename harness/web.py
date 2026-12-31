@@ -28,7 +28,8 @@ from .verification import combine_checks, verification_scripts
 from .runner import Runner
 from .store import RUN_ID_PATTERN, RunStore, delete_record, utc_now
 from .profiles import ProfileError, Profiles
-from .reports import compare_runs, read_json, recent_runs, run_folder
+from .reports import compare_runs, conversation_turns, read_json, recent_runs, run_folder
+from .navigation import Navigation
 from .workspace import INPUT_BYTES, INPUT_FILES, input_names, ordinary
 from .files import FileError, digest
 from .sandbox import recover
@@ -206,6 +207,7 @@ class RunManager:
         config.validate()
         self.root = Path(config.runs_dir).resolve()
         self.profiles = Profiles(config, self.root)
+        self.navigation = Navigation(self.root)
         self.config = self.profiles.config(self.profiles.get(self.profiles.active))
         self.secrets = tuple(value for value in secret_values if value)
         self.model_factory = model_factory or self.create_model
@@ -287,24 +289,41 @@ class RunManager:
         except TimeoutError:
             raise APIError(408, "model_request_timeout") from None
 
-    async def delete_history(self, body):
+    async def delete_history(self, body, session_id=None):
         ids = body.get("ids")
-        if (set(body) != {"ids"} or not isinstance(ids, list) or not 1 <= len(ids) <= 100
+        if (set(body) != {"ids"} or not isinstance(ids, list) or not ids or (not session_id and len(ids) > 100)
                 or any(not isinstance(i, str) for i in ids) or len(set(ids)) != len(ids)):
             raise APIError(400, "invalid_run_selection")
         async with self.start_lock:
             self.root_lock.require(self.root)
             if self.process_control_blocked or any(self.live(i) for i in ids):
                 raise APIError(409, "run_delete_blocked")
+            if session_id:
+                rows = await asyncio.to_thread(recent_runs, self.root, None)
+                if {row["run_id"] for row in rows if row["session_id"] == session_id} != set(ids):
+                    raise APIError(409, "conversation_changed")
+                if self.active and self.active.session_id == session_id and self.live(self.active.store.run_id):
+                    raise APIError(409, "run_delete_blocked")
             directories = [self.folder(i) for i in ids]
+            projects = set()
             # 整批检查通过后才允许删除，必须保留未清理容器的归属证据。
             try:
                 for folder in directories:
                     meta = read_json(folder / "metadata.json")
+                    if session_id:
+                        if meta.get("session_id") != session_id or not isinstance(meta.get("workspace"), str):
+                            raise APIError(409, "conversation_changed")
+                        projects.add(os.path.normcase(meta["workspace"]))
                     sandbox = read_json(folder / "sandbox.json", {"containers": []})
                     if (meta.get("run_id") != folder.name or not isinstance(sandbox.get("containers"), list)
                             or any(c.get("state") != "removed" for c in sandbox["containers"])):
                         raise APIError(409, "run_delete_blocked")
+                if session_id:
+                    if len(projects) != 1:
+                        raise APIError(409, "conversation_changed")
+                    await self.sessions.remove(session_id, projects.pop())
+                    if session_id in self.navigation.titles:
+                        self.navigation.rename(session_id, "")
                 for folder in directories:
                     await asyncio.to_thread(delete_record, self.root, folder)
             except (AttributeError, OSError, ValueError):
@@ -716,7 +735,26 @@ class RunManager:
         if self.compacting and method == "POST" and path != "/api/memory/list":
             raise APIError(409, "session_compacting")
         if method == "POST" and path in {"/api/workspaces/browse", "/api/workspaces/select", "/api/workspaces/create"}:
-            return await asyncio.to_thread(pick_workspace, path.rsplit("/", 1)[1], body)
+            action = path.rsplit("/", 1)[1]
+            result = await asyncio.to_thread(pick_workspace, action, body)
+            if action != "browse":
+                self.navigation.select(result["path"])
+            return result
+        thread = re.fullmatch(r"/api/sessions/([0-9a-f]{32})/(messages|rename|delete)", path)
+        if thread and method == "GET" and thread[2] == "messages":
+            return {"turns": await asyncio.to_thread(conversation_turns, self.root, thread[1])}
+        if thread and method == "POST" and thread[2] == "delete":
+            return await self.delete_history(body, thread[1])
+        if thread and method == "POST" and thread[2] == "rename":
+            title = body.get("title")
+            if set(body) != {"title"} or not isinstance(title, str) or not 1 <= len(title.strip()) <= 100:
+                raise APIError(400, "invalid_conversation_title")
+            async with self.start_lock:
+                rows = await asyncio.to_thread(recent_runs, self.root, None)
+                if not any(row["session_id"] == thread[1] for row in rows):
+                    raise APIError(404, "conversation_missing")
+                self.navigation.rename(thread[1], title.strip())
+            return {"title": title.strip()}
         meter = re.fullmatch(r"/api/sessions/([0-9a-f]{32})/(context|compact)", path)
         if meter and (method, meter[2]) in {("GET", "context"), ("POST", "compact")}:
             return await self.session_context(meter[1], body)
@@ -747,8 +785,10 @@ class RunManager:
         if method == "POST" and path == "/api/history/delete":
             return await self.delete_history(body)
         if method == "GET" and path == "/api/runs":
-            rows = await asyncio.to_thread(recent_runs, self.root)
-            return {"runs": [{**row, "status": row["status"] or self.transient_status(row["run_id"])}
+            rows = await asyncio.to_thread(recent_runs, self.root, None)
+            rows.sort(key=lambda row: (row["started_at"] or "", row["run_id"]), reverse=True)
+            return {"workspaces": self.navigation.paths, "titles": self.navigation.titles,
+                    "runs": [{**row, "status": row["status"] or self.transient_status(row["run_id"])}
                              for row in rows]}
         if method == "POST" and path == "/api/runs":
             return await self.start(body)
@@ -907,6 +947,7 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
         # 同源页面先获取令牌和默认工作目录，后续 API 调用通过请求头携带令牌。
         return {"token": token, "default_workspace": str(Path.cwd()),
                 "workspace_root": str(WORKSPACES), "home": str(Path.home()),
+                "workspaces": manager.navigation.paths,
                 "drives": os.listdrives() if os.name == "nt" else ["/"],
                 "process_control_blocked": manager.process_control_blocked,
                 "input_bytes": INPUT_BYTES, "input_count": INPUT_FILES, "read_bytes": manager.config.max_file_bytes,
@@ -921,11 +962,12 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
         # 静态资源仅映射固定路径，其他请求在读取有界 JSON 后交给业务路由。
         url = "/" + path
         if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/workspaces.js",
-                                                "/conversation.js", "/horizon.svg", "/style.css"}:
+                                                "/conversation.js", "/sidebar.js", "/horizon.svg", "/style.css"}:
             name, mime = {"/": ("index.html", "text/html"),
                           "/review.js": ("review.js", "text/javascript"),
                           "/settings.js": ("settings.js", "text/javascript"),
                           "/workspaces.js": ("workspaces.js", "text/javascript"),
+                          "/sidebar.js": ("sidebar.js", "text/javascript"),
                           "/conversation.js": ("conversation.js", "text/javascript"),
                           "/horizon.svg": ("horizon.svg", "image/svg+xml"),
                           "/app.js": ("app.js", "text/javascript"),
