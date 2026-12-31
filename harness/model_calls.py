@@ -13,9 +13,10 @@ from .store import RunStore
 class ModelCalls:
     """一次请求占一个序号。摘要、失败与重试同样占预算，缺失用量不补零。"""
 
-    def __init__(self, config: Config, model: Model, store: RunStore, check, controlled):
+    def __init__(self, config: Config, model: Model, store: RunStore, check, controlled, on_text=None):
         self.config, self.model, self.store = config, model, store
         self.check, self.controlled = check, controlled
+        self.on_text = on_text
         self.records: list[dict] = []
         self.summary_calls = 0
         self.usage: dict[str, int] = {}
@@ -84,7 +85,10 @@ class ModelCalls:
     async def _complete(self, messages, tools, row) -> ModelReply:
         began = time.monotonic()
         try:
-            reply = await self.controlled(self.model.complete(messages, tools),
+            options = {}
+            if self.on_text is not None and row["purpose"] == "model":
+                options["on_text"] = lambda part: self.on_text(row["model_call"], part)
+            reply = await self.controlled(self.model.complete(messages, tools, **options),
                                           self.config.request_timeout_seconds, row["purpose"] + "_request_timeout")
             # 注入的适配器也必须满足同一协议。用量在业务层拒绝重复工具 ID 前入账。
             reply = parse_reply({"choices": [{"message": reply.message(), "finish_reason": reply.finish_reason}],

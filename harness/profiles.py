@@ -11,10 +11,10 @@ from uuid import uuid4
 
 import keyring
 
-from .config import Config
+from .config import COMPACTION_WINDOW_PERCENT, Config
 
 FIELDS = ("model", "base_url", "model_context_window", "max_completion_tokens",
-          "completion_token_parameter", "request_timeout_seconds")
+          "completion_token_parameter", "request_timeout_seconds", "auto_compact_token_limit")
 
 
 class ProfileError(Exception):
@@ -57,6 +57,7 @@ class Profiles:
 
     def public(self):
         return {"active": self.active, "profiles": list(self.items.values()),
+                "compaction_window_percent": COMPACTION_WINDOW_PERCENT,
                 "env_key": bool(os.environ.get("HARNESS_API_KEY", "").strip())}
 
     def config(self, item):

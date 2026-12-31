@@ -14,6 +14,8 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+COMPACTION_WINDOW_PERCENT = 70
+
 
 @dataclass(frozen=True)
 class Config:
@@ -44,9 +46,9 @@ class Config:
     max_retries: int = 2  # 首次请求失败后最多再尝试几次。
     retry_base_seconds: float = 0.5  # 退避等待的基础秒数。
     # 字符、字节和 token 是不同预算：分别限制序列化内容、HTTP 响应和模型生成量。
-    max_input_chars: int = 64000  # 模型请求中消息和工具声明的序列化字符上限。
+    max_input_chars: int = 256000  # 模型请求中消息和工具声明的序列化字符上限。
     max_output_chars: int = 16000  # 单条模型消息/工具反馈的序列化字符上限。
-    max_response_bytes: int = 262144  # 模型 HTTP 响应体的字节上限。
+    max_response_bytes: int = 4194304  # 包含 SSE 分片元数据的模型 HTTP 响应体上限。
     max_completion_tokens: int = 4096  # 单次请求的模型生成 token 上限。
     completion_token_parameter: str = "max_tokens"  # 服务商接受的生成上限参数名称。
     # 运行记录和文件访问限制；达到 token 阈值后才压缩较早的完整交互组。
@@ -58,7 +60,7 @@ class Config:
     max_summary_chars: int = 2000  # 累计摘要 JSON 的字符上限；与 token 用量分别计量。
     model_context_window: int = 1000000  # 当前 Qwen3.8-Flash 官方窗口；更换模型时显式配置。
     tokenizer_encoding: str = "o200k_base"  # Qwen 官方建议的请求前估算编码，不等于服务端精确用量。
-    auto_compact_token_limit: int | None = 12000  # 可设更低阈值，实际值不超过模型窗口的 90%。
+    auto_compact_token_limit: int | None = 32000  # 设为 None 时仅按窗口比例触发。
     max_state_chars: int = 16000  # 单次更新计划/记忆的参数字符串长度上限。
     # 全程工具次数、模型格式修复次数、连续相同失败及独立验收的次数上限。
     max_tool_calls: int = 64  # 包含验收命令在内的工具分发总次数上限。
@@ -156,7 +158,7 @@ class Config:
         return asdict(self)
 
     def compaction_threshold(self) -> int:
-        window_limit = self.model_context_window * 90 // 100
+        window_limit = self.model_context_window * COMPACTION_WINDOW_PERCENT // 100
         return min(window_limit, self.auto_compact_token_limit) if self.auto_compact_token_limit is not None else window_limit
 
 

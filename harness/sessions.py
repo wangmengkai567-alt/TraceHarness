@@ -214,6 +214,19 @@ class Sessions:
             raise SessionError("session_run_not_active")
         if doc["summary"] != previous_summary or len(doc["groups"]) != expected_group_seq:
             raise SessionError("session_summary_conflict")
+        return await self._commit_summary(doc, raw, summary)
+
+    async def save_idle_summary(self, identifier, revision, summary):
+        doc, raw = await self.load(identifier)
+        last = doc["last_run"]
+        if doc["revision"] != revision:
+            raise SessionError("session_summary_conflict")
+        if not last or last["pending"] or last["status"] == "running":
+            raise SessionError("session_run_active")
+        return await self._commit_summary(doc, raw, summary)
+
+    async def _commit_summary(self, doc, raw, summary):
+        previous_summary = doc["summary"]
         try:
             validate_summary(summary, len(doc["groups"]), self.config.max_summary_chars)
             if (summary["version"] != previous_summary["version"] + 1

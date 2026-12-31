@@ -18,6 +18,7 @@ from .config import Config
 from .contracts import Halt, ModelError, Status, ToolCall, ToolResult
 from .models import Model
 from .model_calls import ModelCalls
+from .diffs import line_diff
 from .store import RunStore, utc_now
 from .arithmetic import ArithmeticTools
 from .dispatch import ToolDispatcher
@@ -50,7 +51,7 @@ class Tools(Protocol):
 class Runner:
     # 一个实例接收模型和能力依赖；每次 run 的计数、上下文及恢复状态在函数内创建。
     def __init__(self, config: Config, model: Model, *, tools: Tools | None = None,
-                 secrets: tuple[str, ...] = (), approve=None, ask=None, phase=None,
+                 secrets: tuple[str, ...] = (), approve=None, ask=None, phase=None, on_text=None,
                  network_transport=None, network_dns_check=check_public_dns):
         # Web 注入 approve/ask；未提供时不声明对应交互能力。phase 通知当前阶段。
         config.validate()
@@ -59,6 +60,7 @@ class Runner:
         self.secrets = secrets
         self.approve = approve
         self.ask = ask
+        self.on_text = on_text
         self.phase = phase if phase is not None else lambda value: None
         self.termination_unconfirmed = False
         self.network_transport, self.network_dns_check = network_transport, network_dns_check
@@ -158,7 +160,7 @@ class Runner:
                     self.termination_unconfirmed = True
                     raise Halt(Status.FAILED, "process_termination_unconfirmed")
 
-        calls = ModelCalls(config, self.model, store, check, controlled)
+        calls = ModelCalls(config, self.model, store, check, controlled, self.on_text)
         report = RunReport(calls, network, workspace, session_id, self.phase, lambda: time.monotonic() - started)
 
         async def finish(status: Status, reason: str, answer: str | None = None) -> dict:
@@ -218,7 +220,9 @@ class Runner:
             sandbox = Sandbox(store, workspace, report.workspace.rules, verifiers=report.workspace.verifiers)
             store.emit("workspace_selected", source_workspace=str(report.source_workspace), workspace=str(workspace))
             files = FileTools(workspace, config.max_file_bytes, config.max_directory_entries,
-                              reserved_paths=report.workspace.verifiers)
+                              reserved_paths=report.workspace.verifiers,
+                              on_edit=lambda call_id, path, before, after: store.emit(
+                                  "file_edited", call_id=call_id, path=path, **line_diff(before, after)))
             try:
                 rules = files.rules(config.max_rules_bytes)
             except FileError as error:

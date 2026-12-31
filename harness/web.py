@@ -17,11 +17,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from .config import Config
+from .diffs import artifact_diff
 from .models import OpenAICompatibleModel
 from .verification import combine_checks, verification_scripts
 from .runner import Runner
@@ -35,6 +36,7 @@ from .processes import TerminationUnconfirmed
 from .contracts import ModelError, ToolResult
 from .clarification import MAX_ANSWER_CHARS
 from .sessions import Sessions, SessionError
+from .session_context import SessionContext
 from .memory import Memory, MemoryError
 from .ownership import RunRootError, RunRootLock
 from urllib.parse import parse_qs, quote
@@ -71,6 +73,27 @@ class ActiveRun:
     session_id: str | None = None
     request_id: str | None = None
     request_signature: str | None = None
+    text_call: int = 0
+    text_sequence: int = 0
+    draft: str = ""
+
+    def receive_text(self, call, part):
+        if self.text_call != call:
+            self.draft = ""
+            self.text_call = call
+        self.text_sequence = self.store.sequence
+        self.draft += part
+
+    def visible_text(self):
+        # 跨分片的密钥不能先发一半；结尾尚可能构成密钥的部分留到下一次判断。
+        text = self.store.redact(self.draft)
+        keep = 0
+        for secret in self.store.secrets:
+            for n in range(min(len(secret) - 1, len(text)), keep, -1):
+                if text.endswith(secret[:n]):
+                    keep = n
+                    break
+        return text[:len(text) - keep]
 
 
 async def read_attachments(request: Request) -> tuple[dict, dict[str, bytes]]:
@@ -141,6 +164,7 @@ class RunManager:
         self.sessions = Sessions(config)
         self.owner = uuid4().hex
         self.start_lock = asyncio.Lock()
+        self.compacting = False
         password = os.environ.get("HARNESS_REDIS_PASSWORD", "")
         if password:
             self.secrets += (password,)
@@ -175,6 +199,39 @@ class RunManager:
             finally:
                 self.config = self.profiles.config(self.profiles.get(self.profiles.active))
             return self.profiles.public()
+
+    async def session_context(self, identifier, body):
+        if body is not None:
+            if set(body) != {"revision", "model_profile"} or type(body["revision"]) is not int:
+                raise APIError(400, "invalid_compaction_request")
+            if self.start_lock.locked():
+                raise APIError(409, "another_run_is_active")
+        try:
+            if body is None:
+                doc, _ = await self.sessions.load(identifier)
+                return SessionContext(doc, self.config, self.memory).info()
+            async with self.start_lock:
+                if self.active and self.active.job and not self.active.job.done():
+                    raise APIError(409, "another_run_is_active")
+                if body["model_profile"] != self.profiles.active:
+                    raise APIError(409, "model_profile_changed")
+                self.compacting = True
+                try:
+                    doc, _ = await self.sessions.load(identifier)
+                    if doc["revision"] != body["revision"]:
+                        raise SessionError("session_summary_conflict")
+                    context = SessionContext(doc, self.config, self.memory)
+                    try:
+                        model = self.model_factory()
+                    except ValueError:
+                        raise APIError(400, "model_configuration_unavailable") from None
+                    return await context.compress(model, self.secrets, self.sessions, self.memory)
+                finally:
+                    self.compacting = False
+        except ModelError as exc:
+            raise APIError(400, exc.code) from None
+        except TimeoutError:
+            raise APIError(408, "model_request_timeout") from None
 
     async def delete_history(self, body):
         ids = body.get("ids")
@@ -237,6 +294,8 @@ class RunManager:
         record.job.add_done_callback(self.jobs.discard)
 
     async def start(self, body: dict, uploads: dict[str, bytes] | None = None) -> dict:
+        if self.compacting:
+            raise APIError(409, "session_compacting")
         # Redis awaits must not let two requests bypass the single-active-run check.
         async with self.start_lock:
             return await self.start_locked(body, uploads or {})
@@ -338,6 +397,7 @@ class RunManager:
         runner = None
         try:
             runner = Runner(self.config, model, secrets=self.secrets,
+                            on_text=record.receive_text if isinstance(model, OpenAICompatibleModel) else None,
                             approve=lambda spec: self.request_approval(record, spec),
                             ask=lambda call_id, question, duration: self.request_question(record, call_id, question, duration),
                             phase=lambda value: setattr(record, "status", value))
@@ -540,16 +600,40 @@ class RunManager:
                         # 大段消息仅展示预览，但保留轮次、尝试次数等字段供界面显示进度。
                         progress = {key: event["data"][key]
                                     for key in ("turn", "attempt", "model_call", "final_response_only", "version",
+                                                "name", "call_id", "purpose", "path", "added", "removed",
                                                 "from_group_seq", "covered_group_seq", "input_chars_before",
                                                 "input_chars_after", "input_tokens_before_estimate", "input_tokens_after_estimate",
                                                 "threshold_tokens", "summary_chars", "usage", "code")
                                     if key in event["data"]}
+                        if event["type"] == "tool_responded":
+                            progress["result"] = {k: event["data"]["result"].get(k) for k in ("ok", "error")}
+                        if event["type"] == "model_responded":
+                            progress["message"] = {"content": event["data"]["message"].get("content")}
                         event["data"] = {**progress, "preview": wire[:DETAIL_LIMIT], "display_truncated": True}
                     events.append(event)
         except FileNotFoundError:
             pass
         return {"events": events, "cursor": events[-1]["sequence"] if events else after,
                 "has_more": has_more}
+
+    async def live_events(self, record, cursor):
+        # 已落盘的操作按序号增量交付；预览只驻留内存，刷新时从当前回复重新开始。
+        sent, previous = None, ""
+        while record and not record.job.done():
+            if cursor < record.store.sequence:
+                page = await asyncio.to_thread(self.events, record.store.directory, cursor)
+                if page["events"]:
+                    cursor = page["cursor"]
+                    yield json.dumps(page, ensure_ascii=False) + "\n"
+                    continue
+            stamp = (record.text_call, len(record.draft))
+            if record.draft and cursor == record.text_sequence and sent != stamp:
+                text = record.visible_text()
+                append = sent and sent[0] == stamp[0] and text.startswith(previous)
+                yield json.dumps({"call": record.text_call, "append": bool(append),
+                                  "text": text[len(previous):] if append else text}, ensure_ascii=False) + "\n"
+                previous, sent = text, stamp
+            await asyncio.sleep(.04)
 
     def snapshot(self, run_id: str) -> dict:
         # 将磁盘快照与当前活跃状态组合成页面数据；有终态时优先采用终态文件。
@@ -580,6 +664,11 @@ class RunManager:
 
     async def dispatch(self, method: str, path: str, body=None):
         # 业务路由：运行列表/详情、启动、事件增量、取消、审批；不负责 HTTP 安全校验。
+        if self.compacting and method == "POST" and path != "/api/memory/list":
+            raise APIError(409, "session_compacting")
+        meter = re.fullmatch(r"/api/sessions/([0-9a-f]{32})/(context|compact)", path)
+        if meter and (method, meter[2]) in {("GET", "context"), ("POST", "compact")}:
+            return await self.session_context(meter[1], body)
         if method == "POST" and path == "/api/memory/list":
             return {"entries": self.memory.list(body)}
         if method == "POST" and path in {"/api/memory/create", "/api/memory/update", "/api/memory/delete"}:
@@ -634,7 +723,7 @@ class RunManager:
                                 "run_not_finished", "run_id_mismatch"}:
                     raise APIError(409, "invalid_run_report") from None
                 raise APIError(400, code) from None
-        if method == "GET" and action and action.startswith("artifact?"):
+        if method == "GET" and action and action.startswith(("artifact?", "diff?")):
             folder = self.folder(run_id)
             if not (folder / "result.json").is_file():
                 raise APIError(409, "run_not_finished")
@@ -646,8 +735,12 @@ class RunManager:
                 raise APIError(400, "invalid_artifact_path")
             name = query["path"][0]
             manifest = read_json(folder / "workspace_manifest.json", {})
-            entry = next((e for e in manifest.get("changes", []) if e["path"] == name and e["change"] != "deleted"), None)
-            if not entry or entry["bytes"] > 64 * 1024 * 1024:
+            entry = next((e for e in manifest.get("changes", []) if e["path"] == name), None)
+            if entry and action.startswith("diff?"):
+                if "before_sha256" not in entry:
+                    return {"unavailable": "diff_snapshot_missing"}
+                return await asyncio.to_thread(artifact_diff, folder, entry, self.secrets)
+            if not entry or entry["change"] == "deleted" or entry["bytes"] > 64 * 1024 * 1024:
                 raise APIError(404, "artifact_unavailable")
             try:
                 path = ordinary(folder / "workspace", name)
@@ -661,11 +754,16 @@ class RunManager:
                 "Content-Disposition": "attachment; filename*=UTF-8''" + quote(Path(name).name)})
         if method == "GET" and action is None:
             return self.snapshot(run_id)
-        if method == "GET" and action and action.startswith("events?after="):
-            cursor = action.removeprefix("events?after=")
+        if method == "GET" and action and action.startswith(("events?after=", "live?after=")):
+            endpoint, cursor = action.split("?after=", 1)
             if not cursor.isascii() or not cursor.isdigit() or len(cursor) > 12:
                 raise APIError(400, "invalid_cursor")
-            return await asyncio.to_thread(self.events, self.folder(run_id), int(cursor))
+            folder = self.folder(run_id)
+            if endpoint == "live":
+                return StreamingResponse(self.live_events(self.live(run_id), int(cursor)),
+                                         media_type="application/x-ndjson",
+                                         headers={"X-Accel-Buffering": "no"})
+            return await asyncio.to_thread(self.events, folder, int(cursor))
         if method == "POST" and action == "cancel":
             if body:
                 raise APIError(400, "unexpected_body")
@@ -774,10 +872,11 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
     async def route(request: Request, path: str):
         # 静态资源仅映射固定路径，其他请求在读取有界 JSON 后交给业务路由。
         url = "/" + path
-        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/horizon.svg", "/style.css"}:
+        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/conversation.js", "/horizon.svg", "/style.css"}:
             name, mime = {"/": ("index.html", "text/html"),
                           "/review.js": ("review.js", "text/javascript"),
                           "/settings.js": ("settings.js", "text/javascript"),
+                          "/conversation.js": ("conversation.js", "text/javascript"),
                           "/horizon.svg": ("horizon.svg", "image/svg+xml"),
                           "/app.js": ("app.js", "text/javascript"),
                           "/style.css": ("style.css", "text/css")}[url]

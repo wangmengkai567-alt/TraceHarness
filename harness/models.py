@@ -78,6 +78,80 @@ def parse_reply(payload: dict, config: Config) -> ModelReply:
         raise ModelError("model_invalid_response", usage=usage) from exc
 
 
+async def streamed_reply(response, config, on_text):
+    """按 SSE 消息组装单条回复；只推送公开文本，完整校验前不派发工具。"""
+    content, calls, usage = [], {}, {}
+    reason = None
+    received = characters = 0
+    buffer = bytearray()
+    lines = []
+    async for chunk in response.aiter_bytes():
+        received += len(chunk)
+        if received > config.max_response_bytes:
+            raise ModelError("model_response_byte_limit")
+        buffer.extend(chunk)
+        while (end := buffer.find(b"\n")) >= 0:
+            line = bytes(buffer[:end]).rstrip(b"\r")
+            del buffer[:end + 1]
+            if line.startswith(b"data:"):
+                lines.append(line[5:].lstrip(b" "))
+            if line or not lines:
+                continue
+            data = b"\n".join(lines)
+            lines.clear()
+            if data.strip() == b"[DONE]":
+                if reason is None or sorted(calls) != list(range(len(calls))):
+                    raise ModelError("model_incomplete_response", usage=usage)
+                message = {"role": "assistant", "content": "".join(content) or None,
+                           "tool_calls": [calls[i] for i in range(len(calls))]}
+                return parse_reply({"choices": [{"message": message, "finish_reason": reason}],
+                                    "usage": usage}, config)
+            try:
+                event = json.loads(data)
+                if event.get("error"):
+                    raise ModelError("model_stream_error", usage=usage)
+                if event.get("usage") is not None:
+                    if not isinstance(event["usage"], dict):
+                        raise ValueError
+                    usage = event["usage"]
+                choices = event["choices"]
+                if choices == []:
+                    continue
+                if len(choices) != 1 or choices[0]["index"] != 0 or reason is not None:
+                    raise ValueError
+                delta = choices[0]["delta"]
+                if delta.get("role", "assistant") != "assistant":
+                    raise ValueError
+                text = delta.get("content")
+                if text is not None:
+                    if not isinstance(text, str):
+                        raise ValueError
+                    characters += len(text)
+                    if characters > config.max_output_chars:
+                        raise ModelError("model_output_limit", usage=usage)
+                    if text:
+                        content.append(text)
+                        on_text(text)
+                for part in delta.get("tool_calls") or []:
+                    index = part["index"]
+                    if type(index) is not int or not 0 <= index < config.max_tool_calls_per_turn:
+                        raise ModelError("model_tool_call_limit", usage=usage)
+                    call = calls.setdefault(index, {"id": "", "type": "", "function": {"name": "", "arguments": ""}})
+                    for key in ("id", "type"):
+                        if part.get(key):
+                            if call[key] and call[key] != part[key]:
+                                raise ValueError
+                            call[key] = part[key]
+                    fn = part.get("function", {})
+                    for key in ("name", "arguments"):
+                        if fn.get(key) is not None:
+                            call["function"][key] += fn[key]
+                reason = choices[0].get("finish_reason")
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError, RecursionError):
+                raise ModelError("model_invalid_response", usage=usage) from None
+    raise ModelError("model_incomplete_response", usage=usage)
+
+
 class OpenAICompatibleModel:
     """实现 Chat Completions 工具协议，模型名由配置指定，不硬编码服务商型号。"""
 
@@ -90,10 +164,12 @@ class OpenAICompatibleModel:
         self.api_key = api_key
         self.transport = transport
 
-    async def complete(self, messages: list[dict], tools: list[dict]) -> ModelReply:
+    async def complete(self, messages: list[dict], tools: list[dict], *, on_text=None) -> ModelReply:
         # 通过可配置字段兼容 max_tokens / max_completion_tokens，单次生成上限保持一致。
-        payload = {"model": self.config.model, "messages": messages, "stream": False,
+        payload = {"model": self.config.model, "messages": messages, "stream": on_text is not None,
                    self.config.completion_token_parameter: self.config.max_completion_tokens}
+        if on_text is not None:
+            payload["stream_options"] = {"include_usage": True}
         # 没有可用工具时省略 tools 字段，兼容不接受空工具数组的服务商。
         if tools:
             payload.update(tools=tools, tool_choice="auto")
@@ -109,6 +185,8 @@ class OpenAICompatibleModel:
                         code = response.status_code
                         raise ModelError(f"model_http_{code}",
                                          retryable=code in {408, 409, 429, 500, 502, 503, 504})
+                    if on_text is not None:
+                        return await streamed_reply(response, self.config, on_text)
                     body = bytearray()
                     # 按块读取并先检查原始字节上限，避免将任意大的响应载入内存。
                     async for chunk in response.aiter_bytes():

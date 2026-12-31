@@ -4,7 +4,7 @@
 function bindModels(initial) {
   const modal = $("models-dialog"), form = $("model-form"), fields = $("model-fields");
   const inputs = {model: "model-name", base_url: "model-url", model_context_window: "model-window",
-    max_completion_tokens: "model-output", completion_token_parameter: "model-parameter",
+    auto_compact_token_limit: "model-compact", max_completion_tokens: "model-output", completion_token_parameter: "model-parameter",
     request_timeout_seconds: "model-timeout"};
   const errors = {
     invalid_model_profile: "请检查模型名和接口根地址。远程地址需使用 HTTPS，不要填写 /chat/completions 或查询参数。",
@@ -23,12 +23,19 @@ function bindModels(initial) {
     model_request_timeout: "测试超时，请检查服务是否可用。"
   };
   let data, current, busy = false;
+  function threshold(profile) {
+    const cap = Math.floor(profile.model_context_window * data.compaction_window_percent / 100);
+    return Math.min(profile.auto_compact_token_limit ?? cap, cap);
+  }
   function update(value) {
     data = value;
     const active = data.profiles.find(item => item.id === data.active);
     text("service-model", active.model);
     $("service-model").title = active.model;
     $("switch-model").dataset.profile = active.id;
+    $("switch-model").dataset.window = active.model_context_window;
+    $("switch-model").dataset.threshold = threshold(active);
+    meter?.update();
   }
   function feedback(message = "", failed = false) {
     text("model-feedback", message);
@@ -39,6 +46,7 @@ function bindModels(initial) {
     for (const [name, id] of Object.entries(inputs)) {
       body[name] = $(id).type === "number" ? $(id).valueAsNumber : $(id).value.trim();
     }
+    if (!$("model-compact").value) body.auto_compact_token_limit = null;
     return body;
   }
   function changed() {
@@ -46,6 +54,14 @@ function bindModels(initial) {
     return !!body.api_key || Object.keys(inputs).some(name => body[name] !== current[name]);
   }
   function refresh() {
+    const draft = read(), limit = threshold(draft);
+    const percent = data.compaction_window_percent + "%";
+    $("model-compact").placeholder = "按窗口的 " + percent + " 计算";
+    const capped = draft.auto_compact_token_limit > limit;
+    text("compact-preview", $("model-window").validity.valid && $("model-compact").validity.valid && limit > 0 ?
+      (capped ? "已按窗口的 " + percent + " 封顶。" : "") +
+      Math.ceil(limit * .75).toLocaleString() + " Token 时提醒，" + limit.toLocaleString() + " Token 时尝试压缩。" +
+      (capped ? "" : "上限为窗口的 " + percent + "。") : "请填写有效的窗口和压缩阈值。");
     const same = $("model-url").value.trim().replace(/\/+$/, "") === current.base_url.replace(/\/+$/, "");
     const known = same && (current.source === "vault" || data.env_key);
     $("model-key").required = !known;
@@ -67,6 +83,7 @@ function bindModels(initial) {
       btn.setAttribute("aria-pressed", String(profile.id === current.id));
       btn.append(node("strong", "", profile.model),
         node("small", "", new URL(profile.base_url).host),
+        node("small", "", "压缩阈值 " + threshold(profile).toLocaleString()),
         node("span", "", [profile.id === data.active ? "使用中" : "", profile.id === "default" ? "启动配置" : ""].filter(Boolean).join(" · ")));
       btn.title = profile.model + " · " + profile.base_url;
       btn.addEventListener("click", () => { if (profile.id !== current.id && discard()) choose(profile); });

@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .files import FileError, digest
 
+DIFF_BYTES = 256 * 1024
 INPUT_FILES = 1000
 INPUT_BYTES = 64 * 1024 * 1024
 SCAN_FILES = 10000
@@ -125,6 +126,11 @@ class Workspace:
             destination = (store.directory / "verifiers" if private else self.root) / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(raw)
+            # 原文存放在执行目录之外，不挂载给工具，也不复制私有验收脚本。
+            if not private and len(raw) <= DIFF_BYTES:
+                original = store.directory / "originals" / name
+                original.parent.mkdir(parents=True, exist_ok=True)
+                original.write_bytes(raw)
             index = self.verifiers if private else self.baseline
             index[name] = {"sha256": digest(raw), "bytes": len(raw)}
             if name == "AGENTS.md":
@@ -191,6 +197,9 @@ class Workspace:
                 if name not in seen:
                     changes.append({"path": name, "change": "deleted", "before_sha256": old["sha256"],
                                     "sha256": None, "bytes": None})
+        for change in changes:
+            if self.baseline.get(change["path"], {}).get("bytes", 0) > DIFF_BYTES:
+                change["diff_unavailable"] = "diff_size"
         self.final_files = {os.path.normcase(name): value for name, value in seen.items()}
         self.manifest.update(changes=changes, complete=not errors, errors=errors)
         self.store.write_json("workspace_manifest.json", self.manifest)

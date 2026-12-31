@@ -27,10 +27,11 @@ def digest(raw: bytes) -> str:
 class FileTools:
     # root 是本次运行选定的工作目录；所有工具路径必须是它内部的相对路径。
     def __init__(self, workspace: Path, max_bytes: int = 65536, max_entries: int = 200,
-                 *, reserved_paths=()):
+                 *, reserved_paths=(), on_edit=None):
         # 先解析真实根目录，再保存单文件字节数和目录条目数上限。
         self.root = workspace.resolve(strict=True)
         self.max_bytes, self.max_entries = max_bytes, max_entries
+        self.on_edit = on_edit
         self.reserved_paths = {self.root / name for name in reserved_paths}
 
     def path(self, value: str) -> Path:
@@ -106,7 +107,7 @@ class FileTools:
                 "parameters": {"type": "object", "properties": properties,
                                "required": required, "additionalProperties": False}}}
 
-    def write(self, value: str, content: str, expected_hash: str | None) -> dict:
+    def write(self, value: str, content: str, expected_hash: str | None) -> tuple[bytes, bytes]:
         # expected_hash=None 表示仅新建；提供哈希表示覆盖已有文件且内容必须仍匹配。
         path = self.path(value)
         if path.name.casefold() == "agents.md":
@@ -178,7 +179,8 @@ class FileTools:
                 stream.truncate()
                 stream.flush()
                 os.fsync(stream.fileno())
-        return {"path": value, "sha256": digest(raw), "bytes": len(raw)}
+        # 仅向调用方返回已确认落盘的前后版本，原文不进入工具反馈。
+        return (b"" if expected_hash is None else old), raw
 
     async def execute(self, call: ToolCall) -> ToolResult:
         # 模型调用入口：校验参数后分发操作，将预期文件错误转换成结构化反馈。
@@ -204,8 +206,11 @@ class FileTools:
             if not isinstance(args["content"], str) or not (args["expected_hash"] is None or
                     isinstance(args["expected_hash"], str) and len(args["expected_hash"]) == 64):
                 raise FileError("invalid_file_arguments")
-            return ToolResult(True, self.write(args["path"], args["content"], args["expected_hash"]))
+            before, after = self.write(args["path"], args["content"], args["expected_hash"])
         except FileError as error:
             return ToolResult(False, error=str(error))
         except (OSError, ValueError, TypeError, RuntimeError, RecursionError):
             return ToolResult(False, error="file_access_error")
+        if self.on_edit:
+            self.on_edit(call.id, args["path"], before, after)
+        return ToolResult(True, {"path": args["path"], "sha256": digest(after), "bytes": len(after)})

@@ -32,6 +32,12 @@ def delete_record(root: Path, directory: Path):
     shutil.rmtree(directory)
 
 
+def redact_text(value, secrets):
+    for secret in secrets:
+        value = value.replace(secret, "[REDACTED]")
+    return value
+
+
 class RunStore:
     """每次运行只允许一个写入者；事件在后续动作开始前完成刷新。"""
 
@@ -58,9 +64,7 @@ class RunStore:
     def redact(self, value):
         # 递归替换已知密钥，包括字典键和嵌套列表；这是已知字符串脱敏，并非通用隐私识别。
         if isinstance(value, str):
-            for secret in self.secrets:
-                value = value.replace(secret, "[REDACTED]")
-            return value
+            return redact_text(value, self.secrets)
         if isinstance(value, dict):
             return {self.redact(str(key)): self.redact(item) for key, item in value.items()}
         if isinstance(value, (tuple, list)):

@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/review.js" defer></script>
   <script src="/settings.js" defer></script>
+  <script src="/conversation.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -66,10 +67,14 @@
           <label for="model-key">API 密钥</label>
           <input id="model-key" type="password" autocomplete="new-password" maxlength="2048" spellcheck="false">
           <p id="key-hint" class="muted"></p>
+          <div class="param-grid">
+            <div><label for="model-window">上下文窗口（Token）</label><input type="number" id="model-window" min="1" required></div>
+            <div><label for="model-compact">自动压缩阈值（Token）</label><input type="number" id="model-compact" min="1" aria-describedby="compact-preview"></div>
+          </div>
+          <p id="compact-preview" class="muted" role="status"></p>
           <details id="model-advanced">
             <summary>生成与请求参数</summary>
             <div class="param-grid">
-              <div><label for="model-window">上下文窗口（Token）</label><input type="number" id="model-window" min="1" required></div>
               <div><label for="model-output">最大输出（Token）</label><input type="number" id="model-output" min="1" required></div>
               <div><label for="model-parameter">输出上限参数</label><select id="model-parameter"><option>max_tokens</option><option>max_completion_tokens</option></select></div>
               <div><label for="model-timeout">请求超时（秒）</label><input type="number" id="model-timeout" step="any" min="0.01" required></div>
@@ -113,7 +118,15 @@
           <button id="open-review" class="quiet-button"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 19V9M10 19V4M16 19v-6M22 19V7"/></svg>运行详情</button>
         </div>
       </div>
-      <section id="approval-section" class="card approval-card" hidden><div class="section-heading"><h2>操作待审批</h2></div><pre id="approval"></pre><div class="actions"><button id="approve" class="primary">批准模拟操作</button><button id="reject" class="outline">拒绝</button></div><p class="muted">仅授权本次调用。Shell 在离线容器内运行，可修改工作副本。模拟审批不执行命令。</p></section>
+      <section id="activity" aria-label="回答与执行过程" hidden>
+        <details id="activity-details">
+          <summary id="activity-toggle">执行过程</summary>
+          <div id="turns"></div>
+        </details>
+        <div id="live-text" class="answer-content plain-line" hidden></div>
+        <div id="live-status" role="status" hidden></div>
+      </section>
+      <section id="approval-section" class="card approval-card" hidden><div class="section-heading"><h2>操作待审批</h2></div><pre id="approval-action"></pre><p class="muted" id="approval-note"></p><details id="approval-info"><summary>查看完整审批信息</summary><pre id="approval"></pre></details><div class="actions"><button id="approve" class="primary">批准模拟操作</button><button id="reject" class="outline">拒绝</button></div><p class="muted">仅授权本次调用。Shell 在离线容器内运行，可修改工作副本。模拟审批不执行命令。</p></section>
       <section id="question-section" class="card question-card" aria-labelledby="question-title" hidden>
         <h2 id="question-title">需要补充信息</h2>
         <p id="user-question" class="plain-line"></p>
@@ -136,6 +149,10 @@
       </div>
       <div id="panel-answer" role="tabpanel" aria-labelledby="tab-answer">
         <article id="answer" class="answer-content"></article>
+        <section id="changed-files" hidden>
+          <h3 id="changes-label">文件变更</h3>
+          <div id="changes-list"></div>
+        </section>
         <div class="answer-foot" id="answer-foot" hidden>
           <button id="outcome-summary" class="quiet-button"></button>
           <button id="open-progress" class="quiet-button" hidden>查看进度</button>
@@ -186,6 +203,7 @@
         <input type="file" id="local-files" multiple hidden>
         <fieldset id="attachments" class="file-list" aria-label="待发送文件" hidden></fieldset>
         <p class="attachment-note" id="attachment-note" role="status" hidden></p>
+        <p id="context-warning" role="status" hidden></p>
         <label class="sr-only" for="task">输入问题</label>
         <textarea id="task" rows="2" required placeholder="问一个问题，或描述想完成的事…" aria-keyshortcuts="Control+Enter Meta+Enter"></textarea>
         <div class="composer-bar">
@@ -200,6 +218,13 @@
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><span class="option-label">选项</span>
             </button>
           </div>
+          <button id="context-meter" class="icon-button" type="button" aria-label="上下文使用情况" aria-haspopup="dialog" title="上下文使用情况">
+            <svg aria-hidden="true" viewBox="0 0 32 32">
+              <circle cx="16" cy="16" r="12" pathLength="100"/>
+              <circle id="meter-arc" cx="16" cy="16" r="12" pathLength="100" stroke-dasharray="0 100"/>
+            </svg>
+            <span id="meter-label">上下文</span>
+          </button>
           <button id="switch-model" type="button" title="选择或配置模型" aria-haspopup="dialog">
             <span id="service-model"></span>
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
@@ -250,6 +275,32 @@
       </section>
     </div>
   </main>
+  <dialog id="context-dialog" aria-labelledby="context-title">
+    <div class="section-heading">
+      <h2 id="context-title">上下文使用情况</h2>
+      <button id="close-context" type="button" class="icon-button close-x" aria-label="关闭上下文">×</button>
+    </div>
+    <p id="active-threshold"></p>
+    <p class="muted" id="meter-caption"></p>
+    <section id="last-measurement" hidden>
+      <div class="meter-line"><strong>模型窗口</strong><span id="window-count"></span></div>
+      <progress id="window-bar" class="progress-track" aria-label="模型窗口占用"></progress>
+      <span id="window-remaining"></span>
+      <div class="meter-line"><strong>自动压缩阈值</strong><span id="threshold-count"></span></div>
+      <progress id="threshold-bar" class="progress-track" aria-label="距离自动压缩阈值"></progress>
+    </section>
+    <section id="session-meter">
+      <h3>会话历史</h3>
+      <p id="history-usage" class="muted"></p>
+      <details id="summary-items" hidden>
+        <summary id="summary-label"></summary>
+        <ul id="summary-list"></ul>
+      </details>
+      <p id="compress-note" class="muted"></p>
+      <p id="compress-result" role="status" hidden></p>
+      <button class="primary" type="button" id="compress" disabled>立即压缩</button>
+    </section>
+  </dialog>
   <main id="history-page" class="management-page" hidden>
     <div class="page-heading">
       <div class="actions"><h1>历史记录</h1><span id="history-count" class="count" role="status"></span></div>

@@ -253,11 +253,12 @@ class CompactionRunnerTests(unittest.IsolatedAsyncioTestCase):
 
 class TokenBudgetTests(unittest.TestCase):
     def test_threshold_is_token_based_and_clamped_to_model_window(self):
-        config = Config(model="test", base_url="https://test.invalid/v1", model_context_window=10000,
-                        auto_compact_token_limit=9500)
+        default = Config(model="test", base_url="https://test.invalid/v1")
+        self.assertEqual(default.compaction_threshold(), 32000)
+        config = replace(default, model_context_window=10000, auto_compact_token_limit=9500)
         config.validate()
-        self.assertEqual(config.compaction_threshold(), 9000)
-        self.assertEqual(replace(config, auto_compact_token_limit=None).compaction_threshold(), 9000)
+        self.assertEqual(config.compaction_threshold(), 7000)
+        self.assertEqual(replace(config, auto_compact_token_limit=None).compaction_threshold(), 7000)
         self.assertEqual(replace(config, auto_compact_token_limit=4000).compaction_threshold(), 4000)
         counter = TokenCounter("o200k_base")
         messages = [{"role": "user", "content": "你好，世界" * 20}]

@@ -8,7 +8,7 @@ let lastRulesContent = null;
 let currentSession = null, resumeId = null, pendingRunRequest = null;
 let defaultWorkspace = "", questionExpanded = false;
 const attachments = new Map();
-let inputLimits;
+let inputLimits, conversation, meter;
 let editingMemory = null, memoryBusy = false, memoryGeneration = 0;
 let lastReportKey = "";
 let displayedLogs = 0, observedTurn = 0, lastAnswerKey = "", lastPlanKey = "", lastHistoryKey = "", prefilledRun = "", formDirty = false;
@@ -27,7 +27,7 @@ Object.assign(reasons, {
   model_incomplete_response: "模型返回了未完成的响应，请查看错误事件与配置。",
   model_content_filtered: "模型服务过滤了响应，未取得可用答复。",
 });
-const eventNames = {verified_file_changed: "受检文件已变化", workspace_prepared: "材料已复制", workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
+const eventNames = {file_edited: "文件写入差异", verified_file_changed: "受检文件已变化", workspace_prepared: "材料已复制", workspace_collected: "产物差异已采集", workspace_selected: "已选择工作副本", verification_started: "开始检查", verification_finished: "检查结束", check_started: "执行检查项", check_finished: "检查项结果", model_repair_requested: "请求修正模型格式", run_started: "运行开始", rules_loaded: "规范已加载", plan_updated: "计划变更", memory_updated: "记忆更新", model_requested: "请求模型", model_responded: "模型回复", tool_requested: "调用工具", tool_responded: "工具反馈", model_error: "模型错误", model_retry_scheduled: "请求重试", context_history_limited: "历史裁剪", final_response_requested: "请求最终答复", tool_dispatch_blocked: "已阻止工具调用", cancel_requested: "请求取消", approval_requested: "等待审批", approval_decided: "审批决定", approval_cancelled: "审批已取消", approval_expired: "审批已过期", simulated_action_completed: "模拟操作完成", run_finished: "运行结束"};
 Object.assign(eventNames, {network_request: "发送网络请求", network_response: "收到网络响应", network_error: "网络错误",
   network_retry_scheduled: "网络请求重试", network_operation: "联网工具结束", model_concise_answer_requested: "请求精简收尾"});
 Object.assign(eventNames, {user_question_requested: "等待用户回答", user_answer_received: "已接收回答",
@@ -53,6 +53,9 @@ Object.assign(reasons, {
   model_profile_changed: "使用中的模型已更改，请打开「模型配置」核对后重新发送。",
   model_key_required: "请在「模型配置」中为当前服务设置密钥。",
   credential_store_unavailable: "系统凭据库不可用，请检查模型配置。",
+  session_compacting: "会话正在压缩，请等待完成后再发送。",
+  model_stream_error: "模型服务中断了输出，未执行未完成的工具调用。",
+  model_incomplete_response: "模型返回的内容不完整，已停止处理该回复。",
   invalid_attachment_form: "附件接收不完整，请重新选择文件。",
   invalid_attachment_name: "附件名称不可用，请重命名后再选择。",
   duplicate_input_file: "附件与其他文件或文件夹重名，请移除重复项或重命名。",
@@ -162,6 +165,7 @@ function controls() {
   $("start").disabled = Boolean(posting || active || waiting || (!currentSession && !$("task").value?.trim()));
   $("task").disabled = posting;
   $("model-settings").disabled = posting;
+  $("context-meter").disabled = posting;
   $("switch-model").disabled = posting;
   $("attachments").disabled = posting;
   $("local-files").disabled = posting;
@@ -187,7 +191,7 @@ function controls() {
   const questionPending = snapshot?.status === "awaiting_user" && snapshot?.question?.status === "pending";
   $("user-answer").disabled = posting || !questionPending;
   $("submit-answer").disabled = posting || !questionPending || !$("user-answer").value?.trim();
-  $("copy-answer").disabled = !snapshot?.result?.answer;
+  $("copy-answer").hidden = !snapshot?.result?.answer;
   const global = $("memory-scope").value === "global";
   const readable = $("workspace").value?.trim() && (!global || $("memory-global-consent").checked);
   const writing = !$("memory-form").hidden;
@@ -841,7 +845,7 @@ function render(value) {
     lastAnswerKey = answerKey;
     if (answer) renderAnswer(answer);
     else if (value.status === "interrupted") emptyAnswer("运行已中断", "未生成最终报告，可以查看已保存的执行轨迹。");
-    else emptyAnswer(value.status === "awaiting_user" ? "需要补充信息" : value.status === "awaiting_approval" ? "等待你的决定" : "任务正在执行", "可以查看最新进展，最终回答将在这里呈现。");
+    else $("answer").replaceChildren();
   }
   $("show-files").hidden = !value.artifacts.length;
   text("artifact-count", value.artifacts.length);
@@ -933,13 +937,24 @@ function render(value) {
       }
       li.append(actions, preview);
     }
+    if (value.result && conversation) li.append(fileComparison(value.run_id, artifact));
     artifacts.append(li);
   }
   if (!value.artifacts.length) artifacts.append(node("li", "empty-note", "本次运行没有生成文件，问答类任务可直接返回回答。"));
   text("file-count", value.artifacts.length);
   text("manifest-status", value.workspace_manifest?.complete ? "差异采集完整；工作副本：" + value.workspace_manifest.workspace : "差异尚未采集完整：" + (value.workspace_manifest?.errors || []).join(", "));
+  conversation?.render(value);
+  meter?.update();
   $("approval-section").hidden = !value.approval || value.approval.status !== "pending";
-  text("approval", value.approval ? pretty(value.approval) : "");
+  const approval = value.approval;
+  if ($("approval-info").dataset.id !== approval?.id) {
+    $("approval-info").open = false;
+    $("approval-info").dataset.id = approval?.id || "";
+  }
+  text("approval-action", approval?.command || approval?.label || "");
+  text("approval-note", approval?.type === "shell" ?
+    [approval.image, approval.container_workspace, "执行时限 " + duration(approval.timeout_seconds)].join(" · ") : "");
+  text("approval", approval ? pretty(approval) : "");
   text("approve", value.approval?.type === "shell" ? "批准执行此命令" : "批准模拟操作");
   const question = value.question;
   $("question-section").hidden = !question || question.status !== "pending";
@@ -1027,6 +1042,7 @@ function appendEvent(event) {
   if (seen.has(event.sequence)) return;
   seen.add(event.sequence);
   recordToolEvent(event);
+  conversation?.event(event);
   appendBounded($("events"), eventDetails(event));
   if (["tool_requested", "tool_responded", "tool_dispatch_blocked"].includes(event.type)) {
     appendBounded($("tool-events"), eventDetails(event)); $("tools-empty").hidden = true;
@@ -1214,7 +1230,7 @@ async function poll() {
     const value = await api("/api/runs/" + run);
     if (generation !== epoch) return;
     render(value);
-    let more = true;
+    let more = !activeStatuses.has(value.status);
     while (more && generation === epoch) {
       const page = await api("/api/runs/" + run + "/events?after=" + cursor);
       if (generation !== epoch) return;
@@ -1224,6 +1240,7 @@ async function poll() {
     if (generation !== epoch) return;
     if (!activeStatuses.has(value.status)) {
       if (value.result?.operations?.some(op => op.turn == null || op.elapsed_ms == null)) renderOperations(value.result);
+      conversation?.finish();
       finishedReading = true;
       nextHistory = 0;
     }
@@ -1260,6 +1277,7 @@ function select(run, page = "studio") {
   text("result-heading", "");
   lastNetworkKey = ""; $("web-sources").replaceChildren(); renderReview(null);
   epoch++; selected = run; cursor = 0; snapshot = null; seen.clear();
+  conversation?.reset(); meter?.reset();
   observedTurn = 0; displayedLogs = 0; lastAnswerKey = ""; lastPlanKey = ""; lastReportKey = "";
   lastRulesContent = null;
   $("events").replaceChildren(); $("tool-events").replaceChildren(); $("tools-empty").hidden = false;
@@ -1455,6 +1473,8 @@ async function boot() {
         + (scripts.length ? "请添加验收脚本 " + scripts.join("、") + "。脚本仅供执行器使用。" : ""));
     }
     bindModels(session.models);
+    conversation = createConversation();
+    meter = createMeter();
     defaultWorkspace = session.default_workspace;
     setWorkspace(defaultWorkspace);
     text("network-notice", session.network_available ? "联网已启用：搜索词和待读网址会发送给 Tavily，模型可在预算内自动调用。" :
