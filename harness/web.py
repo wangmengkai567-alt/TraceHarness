@@ -13,7 +13,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -42,6 +42,7 @@ from .ownership import RunRootError, RunRootLock
 from urllib.parse import parse_qs, quote
 
 STATIC = Path(__file__).with_name("static")
+WORKSPACES = Path.home() / "Harness Workspaces"
 # 请求体限制按字节计算；事件分页和详情预览限制用于避免一次返回过多内容。
 MAX_BODY = 131072
 PAGE_SIZE = 50
@@ -53,6 +54,59 @@ class APIError(Exception):
     def __init__(self, status: int, code: str):
         # 不把原始系统异常或模型服务响应直接带到网页中。
         self.status, self.code = status, code
+
+
+def workspace_directory(value: str) -> Path:
+    try:
+        path = Path(value).resolve(strict=True)
+        if not path.is_dir():
+            raise ValueError
+        return path
+    except (OSError, ValueError, RuntimeError):
+        raise APIError(400, "workspace_must_exist") from None
+
+
+def pick_workspace(action: str, body: dict) -> dict:
+    if action == "create":
+        name = body.get("name")
+        if (set(body) != {"name"} or not isinstance(name, str) or not 1 <= len(name) <= 80
+                or name != name.strip() or name.endswith(".") or PureWindowsPath(name).is_reserved()
+                or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.casefold() in {".memory", ".redis"}):
+            raise APIError(400, "invalid_workspace_name")
+        try:
+            WORKSPACES.mkdir(mode=0o700, exist_ok=True)
+            if WORKSPACES.is_symlink() or WORKSPACES.is_junction():
+                raise APIError(400, "workspace_root_unavailable")
+            path = WORKSPACES / name
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            raise APIError(409, "workspace_name_taken") from None
+        except (OSError, ValueError):
+            raise APIError(400, "workspace_create_failed") from None
+        return {"path": str(path)}
+
+    value = body.get("path")
+    if (set(body) != {"path"} or not isinstance(value, str) or not Path(value).is_absolute()
+            or (os.name == "nt" and not re.match(r"^[a-zA-Z]:[\\/]", value))):
+        raise APIError(400, "invalid_workspace_path")
+    path = workspace_directory(value)
+    if any(part.casefold() in {".redis", ".memory"} for part in path.parts):
+        raise APIError(400, "workspace_private_directory")
+    if action == "select":
+        return {"path": str(path)}
+    # 只列当前层的文件夹，既不读取文件，也不递归扫描工作空间。
+    folders = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.casefold() not in {".redis", ".memory"} and entry.is_dir(follow_symlinks=False):
+                    folders.append(entry.name)
+                    if len(folders) > 500:
+                        break
+    except OSError:
+        raise APIError(400, "workspace_read_failed") from None
+    return {"path": str(path), "parent": str(path.parent), "folders": sorted(folders[:500], key=str.casefold),
+            "truncated": len(folders) > 500}
 
 
 @dataclass
@@ -313,12 +367,7 @@ class RunManager:
         if (not isinstance(workspace, str) or not workspace.strip() or not isinstance(mode, str)
                 or mode not in {"model", "approval_demo"}):
             raise APIError(400, "invalid_workspace_or_mode")
-        try:
-            path = Path(workspace).resolve(strict=True)
-            if not path.is_dir():
-                raise ValueError
-        except (OSError, ValueError, RuntimeError):
-            raise APIError(400, "workspace_must_exist") from None
+        path = workspace_directory(workspace)
         # 同一请求的身份只取决于提交内容，不受重试时输入文件或自动纳入的规范变化影响。
         submitted = body.get("input_files", [])
         if not isinstance(submitted, list) or any(not isinstance(name, str) for name in submitted):
@@ -666,6 +715,8 @@ class RunManager:
         # 业务路由：运行列表/详情、启动、事件增量、取消、审批；不负责 HTTP 安全校验。
         if self.compacting and method == "POST" and path != "/api/memory/list":
             raise APIError(409, "session_compacting")
+        if method == "POST" and path in {"/api/workspaces/browse", "/api/workspaces/select", "/api/workspaces/create"}:
+            return await asyncio.to_thread(pick_workspace, path.rsplit("/", 1)[1], body)
         meter = re.fullmatch(r"/api/sessions/([0-9a-f]{32})/(context|compact)", path)
         if meter and (method, meter[2]) in {("GET", "context"), ("POST", "compact")}:
             return await self.session_context(meter[1], body)
@@ -679,12 +730,7 @@ class RunManager:
         if method == "POST" and path == "/api/sessions":
             if set(body) != {"workspace"} or not isinstance(body["workspace"], str) or not body["workspace"].strip():
                 raise APIError(400, "invalid_session_project")
-            try:
-                project = Path(body["workspace"]).resolve(strict=True)
-                if not project.is_dir():
-                    raise ValueError
-            except (ValueError, OSError, RuntimeError):
-                raise APIError(400, "workspace_must_exist") from None
+            project = workspace_directory(body["workspace"])
             return self.sessions.public(await self.sessions.create(os.path.normcase(str(project))))
         session_match = re.fullmatch(r"/api/sessions/([0-9a-f]{32})", path)
         if method == "GET" and session_match:
@@ -860,6 +906,8 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
     async def session():
         # 同源页面先获取令牌和默认工作目录，后续 API 调用通过请求头携带令牌。
         return {"token": token, "default_workspace": str(Path.cwd()),
+                "workspace_root": str(WORKSPACES), "home": str(Path.home()),
+                "drives": os.listdrives() if os.name == "nt" else ["/"],
                 "process_control_blocked": manager.process_control_blocked,
                 "input_bytes": INPUT_BYTES, "input_count": INPUT_FILES, "read_bytes": manager.config.max_file_bytes,
                 "models": manager.profiles.public(),
@@ -872,10 +920,12 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
     async def route(request: Request, path: str):
         # 静态资源仅映射固定路径，其他请求在读取有界 JSON 后交给业务路由。
         url = "/" + path
-        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/conversation.js", "/horizon.svg", "/style.css"}:
+        if request.method == "GET" and url in {"/", "/app.js", "/review.js", "/settings.js", "/workspaces.js",
+                                                "/conversation.js", "/horizon.svg", "/style.css"}:
             name, mime = {"/": ("index.html", "text/html"),
                           "/review.js": ("review.js", "text/javascript"),
                           "/settings.js": ("settings.js", "text/javascript"),
+                          "/workspaces.js": ("workspaces.js", "text/javascript"),
                           "/conversation.js": ("conversation.js", "text/javascript"),
                           "/horizon.svg": ("horizon.svg", "image/svg+xml"),
                           "/app.js": ("app.js", "text/javascript"),

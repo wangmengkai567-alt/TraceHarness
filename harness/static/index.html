@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/review.js" defer></script>
   <script src="/settings.js" defer></script>
+  <script src="/workspaces.js" defer></script>
   <script src="/conversation.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -214,8 +215,8 @@
             <button type="button" class="task-option" id="open-check" aria-label="验收条件" aria-haspopup="dialog" title="验收条件">
               <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9M8 12l3 3 5-6"/></svg><span class="option-label">验收</span><span class="count" id="check-count" hidden></span>
             </button>
-            <button class="task-option" type="button" id="open-settings" aria-haspopup="dialog" aria-label="对话选项" title="工作文件夹和会话">
-              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><span class="option-label">选项</span>
+            <button class="task-option" type="button" id="open-settings" aria-haspopup="dialog" aria-label="对话选项" title="工作空间和会话">
+              <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><span class="option-label">选项</span><span id="workspace-badge" class="option-label" hidden></span>
             </button>
           </div>
           <button id="context-meter" class="icon-button" type="button" aria-label="上下文使用情况" aria-haspopup="dialog" title="上下文使用情况">
@@ -233,9 +234,25 @@
         </div>
         <dialog id="chat-settings" aria-labelledby="settings-title">
           <div class="section-heading"><h2 id="settings-title">对话选项</h2><button id="open-help" class="text-button" type="button">运行说明</button></div>
-          <label for="workspace">工作文件夹</label>
-          <input id="workspace" required placeholder="已有文件夹的绝对路径" autocomplete="off">
-          <p class="muted">添加本地文件无需更改此处。工作文件夹决定使用哪些规范和长期记忆，切换后会开始新对话。</p>
+          <input id="workspace" type="hidden">
+          <div id="workspace-options">
+            <div class="section-heading">
+              <strong>工作空间</strong>
+              <button id="create-workspace" type="button" class="text-button" aria-haspopup="dialog">＋ 新建工作空间</button>
+            </div>
+            <details id="workspace-menu">
+              <summary>
+                <svg class="icon" id="workspace-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7h9"/></svg>
+                <span class="workspace-info"><strong id="workspace-name"></strong><small id="workspace-path"></small></span>
+                <span class="workspace-switch">切换</span>
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+              </summary>
+              <div id="workspace-list" aria-label="可切换的工作空间"></div>
+            </details>
+            <button id="browse-workspace" type="button" class="outline full" aria-haspopup="dialog">选择本地文件夹</button>
+          </div>
+          <p id="workspace-error" class="error-banner" role="alert" hidden></p>
+          <p class="muted">切换工作空间会开启新对话，使用该目录的规范和长期记忆。添加附件无需切换。</p>
           <div class="actions">
             <button id="new-session" class="outline" type="button">新建会话</button>
             <button id="continue-session" class="outline" type="button" disabled>继续原会话</button>
@@ -275,6 +292,32 @@
       </section>
     </div>
   </main>
+  <dialog id="workspace-picker" aria-labelledby="picker-title">
+    <form id="picker-form">
+      <h2 id="picker-title"></h2>
+      <div id="picker-create">
+        <label for="picker-name">工作空间名称</label>
+        <input id="picker-name" required maxlength="80" placeholder="例如：毕业设计" autocomplete="off">
+        <p class="muted">将创建独立文件夹 <span id="picker-destination"></span></p>
+      </div>
+      <div id="picker-browse">
+        <label for="picker-path">本地文件夹</label>
+        <div class="picker-location">
+          <button id="picker-up" type="button" class="outline" title="上一级" aria-label="上一级">↑</button>
+          <input id="picker-path" required placeholder="粘贴绝对路径" autocomplete="off" spellcheck="false">
+          <button id="picker-go" type="button" class="outline">前往</button>
+        </div>
+        <div id="picker-shortcuts" class="actions"></div>
+        <div id="picker-folders" aria-label="子文件夹"></div>
+        <p id="picker-hint" class="muted" role="status"></p>
+      </div>
+      <p id="picker-error" class="error-banner" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="picker-cancel" class="outline" type="button">取消</button>
+        <button id="picker-confirm" class="primary" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="context-dialog" aria-labelledby="context-title">
     <div class="section-heading">
       <h2 id="context-title">上下文使用情况</h2>

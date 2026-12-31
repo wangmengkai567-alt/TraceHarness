@@ -8,7 +8,7 @@ let lastRulesContent = null;
 let currentSession = null, resumeId = null, pendingRunRequest = null;
 let defaultWorkspace = "", questionExpanded = false;
 const attachments = new Map();
-let inputLimits, conversation, meter;
+let inputLimits, conversation, meter, workspacePicker;
 let editingMemory = null, memoryBusy = false, memoryGeneration = 0;
 let lastReportKey = "";
 let displayedLogs = 0, observedTurn = 0, lastAnswerKey = "", lastPlanKey = "", lastHistoryKey = "", prefilledRun = "", formDirty = false;
@@ -175,13 +175,13 @@ function controls() {
   $("edit-question").hidden = !snapshot?.metadata?.task || snapshot.metadata.mode === "approval_demo";
   $("open-material").disabled = posting || !inputLimits;
   $("open-check").disabled = posting;
-  $("open-settings").disabled = posting;
+  $("open-settings").disabled = posting || !workspacePicker;
   $("new-session").disabled = posting || active;
   $("continue-session").hidden = !snapshot?.metadata?.session_id;
   $("continue-session").disabled = posting || active || !snapshot?.metadata?.session_id;
   $("demo").disabled = posting || active;
   $("reset-task").disabled = posting;
-  $("workspace").disabled = posting;
+  $("workspace-options").inert = posting;
   $("recent-runs").inert = posting;
   $("cancel").hidden = !snapshot || !activeStatuses.has(snapshot.status);
   $("cancel").disabled = posting || !snapshot || !activeStatuses.has(snapshot.status) || snapshot.finalizing || snapshot.status === "cancelling";
@@ -233,14 +233,15 @@ function openMemoryEditor() {
   controls();
   $("memory-topic").focus();
 }
+function workspaceKey(value) {
+  return /^[a-z]:[\\/]/i.test(value) ? value.replaceAll("/", "\\").toLowerCase() : value;
+}
 function refreshMemoryPage() {
   const scope = memoryScope();
   const global = scope.scope === "global";
   $("consent-row").hidden = !global;
   $("memory-kind").disabled = global;
-  const isDefault = /^[a-z]:\\/i.test(defaultWorkspace)
-    ? scope.workspace.replaceAll("/", "\\").toLowerCase() === defaultWorkspace.toLowerCase()
-    : scope.workspace === defaultWorkspace;
+  const isDefault = workspaceKey(scope.workspace) === workspaceKey(defaultWorkspace);
   text("local-scope", isDefault ? "默认问答" : "当前文件夹");
   text("scope-description", global ? "在所有文件夹中提问时都可匹配这些偏好" :
     isDefault ? "使用默认文件夹的对话可共享相关记忆" : "只有使用这个文件夹的对话可共享相关记忆");
@@ -263,8 +264,9 @@ function invalidateMemoryScope() {
   if (currentPage === "memory") refreshMemoryPage();
 }
 function setWorkspace(value) {
-  if ($("workspace").value === value) return;
+  if (workspaceKey($("workspace").value) === workspaceKey(value)) return;
   $("workspace").value = value;
+  workspacePicker?.render(value);
   $("memory-global-consent").checked = false;
   invalidateMemoryScope();
 }
@@ -548,7 +550,6 @@ for (const [key, dialog] of [["settings", "chat-settings"], ["help", "run-help"]
     $(dialog).showModal();
   });
   $("close-" + key).addEventListener("click", () => {
-    if (key === "settings" && !$("workspace").reportValidity()) return;
     if (key === "check") {
       for (const {path, expected} of checkRows) {
         if (!path.reportValidity() || !expected.reportValidity()) return;
@@ -557,9 +558,6 @@ for (const [key, dialog] of [["settings", "chat-settings"], ["help", "run-help"]
     $(dialog).close();
   });
 }
-$("workspace").addEventListener("invalid", () => {
-  if (!$("chat-settings").open) $("chat-settings").showModal();
-});
 $("check-options").addEventListener("invalid", () => {
   if (!$("check-options").open) $("check-options").showModal();
 }, true);
@@ -1343,7 +1341,7 @@ async function submit(mode) {
       currentSession = null;
       error("这段对话已过期。要保留输入并独立提问，请在「选项」中选择「新建会话」。");
     } else if (e.message === "workspace_must_exist") {
-      error("工作文件夹不存在，请在「选项」中修改路径。");
+      error("工作文件夹不存在，请在「选项」中重新选择工作空间。");
     } else error(reasons[e.message] || "提交失败：" + e.message + "。可在历史记录中核对是否已启动。");
   }
   finally { posting = false; controls(); }
@@ -1427,11 +1425,20 @@ $("task").addEventListener("keydown", event => {
     if (!$("start").disabled) $("task-form").requestSubmit();
   }
 });
-$("workspace").addEventListener("input", () => { formDirty = true; currentSession = null; resumeId = null;
-  $("memory-global-consent").checked = false;
-  invalidateMemoryScope();
-  $("session-state").title = "";
-  text("session-state", "已切换文件夹，下次发送会开始新对话。"); controls(); });
+$("workspace").addEventListener("input", () => {
+  $("input-files").value = "";
+  countInputs();
+  formDirty = hasDraft();
+  if (selected) navigate("studio", "");
+  else {
+    currentSession = resumeId = pendingRunRequest = null;
+    meter?.reset();
+    $("session-state").title = "";
+    error();
+  }
+  text("session-state", "已切换工作空间，下次发送会开始新对话。");
+  controls();
+});
 $("clear-logs").addEventListener("click", clearLogs);
 $("open-trace").addEventListener("click", () => setTab("trace", true));
 $("logs").addEventListener("keydown", (event) => {
@@ -1476,7 +1483,8 @@ async function boot() {
     conversation = createConversation();
     meter = createMeter();
     defaultWorkspace = session.default_workspace;
-    setWorkspace(defaultWorkspace);
+    workspacePicker = bindWorkspaces(session);
+    setWorkspace(workspacePicker.initial);
     text("network-notice", session.network_available ? "联网已启用：搜索词和待读网址会发送给 Tavily，模型可在预算内自动调用。" :
       session.network_enabled ? "联网不可用：尚未配置 Tavily 密钥。" : "联网默认关闭；启用后搜索词和待读网址会发送给 Tavily。");
     const page = pageFromLocation();
