@@ -55,7 +55,7 @@ class Accounts:
     def create(self, name: str, password: str) -> Account:
         if not re.fullmatch("[A-Za-z0-9_.-]{1,64}", name):
             raise ValueError("invalid_username")
-        if not 12 <= len(password) <= 256:
+        if not 8 <= len(password) <= 256:
             raise ValueError("invalid_password")
         salt = os.urandom(16)
         verifier, key = derive(password, salt)

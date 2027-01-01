@@ -183,7 +183,7 @@ function showLogin() {
     $("signup-fields").hidden = !register;
     password.value = repeat.value = "";
     password.autocomplete = register ? "new-password" : "current-password";
-    password.minLength = register ? 12 : 1;
+    password.minLength = register ? 8 : 1;
     repeat.required = register;
     text("login-title", register ? "创建账号" : "登录 Harness Studio");
     text("login-submit", register ? "注册并登录" : "登录");
@@ -203,7 +203,7 @@ function showLogin() {
       location.replace("/");
     } catch (e) {
       const messages = {invalid_login: "用户名或密码不正确。", username_taken: "用户名已被使用。",
-        invalid_username: "请使用字母、数字、点、下划线或短横线。", invalid_password: "请输入 12 至 256 位密码。",
+        invalid_username: "请使用字母、数字、点、下划线或短横线。", invalid_password: "请输入 8 至 256 位密码。",
         login_rate_limited: "尝试次数过多，请稍后再试。"};
       failed(messages[e.message] || "暂时无法连接账号服务，请稍后重试。");
       submit.disabled = toggle.disabled = false;
