@@ -45,7 +45,8 @@ const reasons = {
   input_token_limit: "模型输入与输出预留超过可用 token 窗口。",
   tokenizer_unavailable: "配置的 tokenizer 不可用，任务已停止。",
   model_profile_changed: "使用中的模型已更改，请打开「模型配置」核对后重新发送。",
-  model_key_required: "请在「模型配置」中为当前服务设置密钥。", credential_store_unavailable: "系统凭据库不可用，请检查模型配置。",
+  model_endpoint_denied: "该接口已停用，请在「模型配置」中更换接口。",
+  model_key_required: "请在「模型配置」中为当前服务设置密钥。", credential_store_unavailable: "密钥解密失败，请重新配置模型。",
   session_compacting: "会话正在压缩，请等待完成后再发送。", model_stream_error: "模型服务中断了输出，未执行未完成的工具调用。",
   invalid_attachment_form: "附件接收不完整，请重新选择文件。", invalid_attachment_name: "附件名称不可用，请重命名后再选择。",
   duplicate_input_file: "附件与其他文件或文件夹重名，请移除重复项或重命名。",
@@ -113,6 +114,10 @@ async function api(path, body, files) {
   }
   const response = await fetch(path, options);
   const value = await response.json();
+  if (token && (value.error === "login_required" || value.error === "invalid_token")) {
+    location.replace("/");
+    throw new Error(value.error);
+  }
   if (!response.ok) throw new Error(value.error || "HTTP " + response.status);
   return value;
 }
@@ -1415,6 +1420,10 @@ function select(run, page = "studio", sessionId = null) {
 }
 async function submit(mode) {
   if (posting) return;
+  if (mode === "model" && $("switch-model").dataset.profile === "") {
+    $("model-settings").click();
+    return;
+  }
   const generation = epoch;
   posting = true; controls(); error();
   try {
@@ -1582,6 +1591,7 @@ $("copy-answer").addEventListener("click", async () => {
 async function boot() {
   try {
     const session = await api("/api/session"); token = session.token;
+    if (session.username) bindAccount(session.username);
     inputLimits = {bytes: session.input_bytes, count: session.input_count, read: session.read_bytes};
     serviceChecks = session.check_ids;
     countChecks();
@@ -1607,6 +1617,9 @@ async function boot() {
     showPage(page);
     if (session.process_control_blocked) error("遗留容器清理未确认，新任务已阻止；请核查运行记录中的 sandbox.json。");
     setInterval(() => void poll(), 700);
-  } catch (e) { error("连接服务失败：" + e.message + "。请确认服务已启动并刷新页面。"); }
+  } catch (e) {
+    if (e.message === "login_required") return showLogin();
+    error("连接服务失败：" + e.message + "。请确认服务已启动并刷新页面。");
+  }
 }
 void boot();

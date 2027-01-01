@@ -10,8 +10,8 @@ function bindModels(initial) {
     invalid_model_profile: "请检查模型名和接口根地址。远程地址需使用 HTTPS，不要填写 /chat/completions 或查询参数。",
     model_key_required: "请为这个接口填写有效的 API 密钥。",
     model_profile_changed: "配置已在其他页面更改，请关闭后重新打开。",
-    credential_store_unavailable: "无法访问系统凭据库，请检查系统登录状态和凭据管理器。",
-    old_key_cleanup_failed: "模型配置已更新，但未能删除旧密钥，请在系统凭据管理器中核对。",
+    credential_store_unavailable: "密钥解密失败，请重新填写后保存。",
+    model_endpoint_denied: "请选择服务器允许的模型接口地址。",
     profile_write_failed: "配置未能写入，请检查运行目录的写入权限。",
     model_profile_limit: "最多保存 30 个自定义模型，请先移除不用的配置。",
     another_run_is_active: "任务正在运行，结束后即可更改配置。",
@@ -29,9 +29,9 @@ function bindModels(initial) {
   }
   function update(value) {
     data = value;
-    const active = data.profiles.find(item => item.id === data.active);
-    text("service-model", active.model);
-    $("service-model").title = active.model;
+    const active = data.active ? data.profiles.find(item => item.id === data.active) : data.template;
+    text("service-model", data.active ? active.model : "配置我的模型");
+    $("service-model").title = data.active ? active.model : "请先设置自己的模型和 API 密钥";
     $("switch-model").dataset.profile = active.id;
     $("switch-model").dataset.window = active.model_context_window;
     $("switch-model").dataset.threshold = threshold(active);
@@ -63,15 +63,14 @@ function bindModels(initial) {
       Math.ceil(limit * .75).toLocaleString() + " Token 时提醒，" + limit.toLocaleString() + " Token 时尝试压缩。" +
       (capped ? "" : "上限为窗口的 " + percent + "。") : "请填写有效的窗口和压缩阈值。");
     const same = $("model-url").value.trim().replace(/\/+$/, "") === current.base_url.replace(/\/+$/, "");
-    const known = same && (current.source === "vault" || data.env_key);
+    const known = same && Boolean(current.id);
     $("model-key").required = !known;
-    $("model-key").placeholder = known ? (current.source === "env" ? "留空使用启动配置的密钥" : "留空保留已保存的密钥") : "请输入此服务的 API 密钥";
-    text("key-hint", "新密钥保存在系统凭据管理器中。更换地址需重新填写。");
+    $("model-key").placeholder = known ? "留空保留已保存的密钥" : "请输入自己的 API 密钥";
+    text("key-hint", "密钥按账号加密保存。同一账号可跨浏览器使用，切换接口需重新填写。");
     const use = current.id && !changed();
-    text("save-model", use ? (current.id === data.active ? "正在使用" : "切换使用") :
-      current.id === "default" ? "另存并使用" : "保存并使用");
+    text("save-model", use ? (current.id === data.active ? "正在使用" : "切换使用") : "保存并使用");
     $("save-model").disabled = busy || Boolean(use && current.id === data.active);
-    $("remove-model").hidden = !current.id || current.id === "default";
+    $("remove-model").hidden = !current.id;
   }
   function choose(item) {
     current = item;
@@ -84,13 +83,14 @@ function bindModels(initial) {
       btn.append(node("strong", "", profile.model),
         node("small", "", new URL(profile.base_url).host),
         node("small", "", "压缩阈值 " + threshold(profile).toLocaleString()),
-        node("span", "", [profile.id === data.active ? "使用中" : "", profile.id === "default" ? "启动配置" : ""].filter(Boolean).join(" · ")));
+        node("span", "", profile.id === data.active ? "使用中" : ""));
       btn.title = profile.model + " · " + profile.base_url;
       btn.addEventListener("click", () => { if (profile.id !== current.id && discard()) choose(profile); });
       list.append(btn);
     }
-    text("model-title", !current.id ? "添加模型" : current.id === "default" ? "启动配置" : "编辑模型");
+    text("model-title", current.id ? "编辑模型" : "添加模型");
     for (const [name, id] of Object.entries(inputs)) $(id).value = current[name];
+
     $("model-key").value = "";
     $("model-advanced").open = false;
     feedback();
@@ -101,12 +101,12 @@ function bindModels(initial) {
   }
   async function open() {
     if (busy || posting) return;
-    choose(data.profiles.find(item => item.id === data.active));
+    choose(data.active ? data.profiles.find(item => item.id === data.active) : data.template);
     modal.showModal();
     lock(true);
     try {
       update(await api("/api/models"));
-      choose(data.profiles.find(item => item.id === data.active));
+      choose(data.active ? data.profiles.find(item => item.id === data.active) : data.template);
     } catch (e) { feedback("读取配置失败，请重新打开。", true); }
     finally { lock(false); }
   }
@@ -121,7 +121,7 @@ function bindModels(initial) {
     if (busy) return;
     const body = read();
     if (action === "remove") {
-      if (!window.confirm("删除「" + current.model + "」的配置和专用密钥？正在使用的配置删除后将切回启动配置。")) return;
+      if (!window.confirm("删除「" + current.model + "」的配置和专用密钥？删除正在使用的模型后，需重新选择或配置模型。")) return;
     } else if (action !== "activate") {
       if (!form.reportValidity()) return;
       if (body.max_completion_tokens >= Math.floor(body.model_context_window * .95)) {
@@ -137,13 +137,14 @@ function bindModels(initial) {
       update(result);
       pendingRunRequest = null;
       if (action === "remove") {
-        choose(data.profiles.find(item => item.id === data.active));
+        choose(data.active ? data.profiles.find(item => item.id === data.active) : data.template);
         feedback("配置已删除。");
       } else modal.close();
     } catch (e) {
       feedback(errors[e.message] || "操作失败，请核对配置和服务状态（" + e.message + "）。", true);
     } finally { lock(false); }
   }
+  $("model-url").replaceChildren(...initial.endpoints.map(url => new Option(url, url)));
   update(initial);
   $("model-settings").addEventListener("click", open);
   $("switch-model").addEventListener("click", open);
@@ -152,7 +153,7 @@ function bindModels(initial) {
   modal.addEventListener("close", () => { $("model-key").value = ""; });
   $("add-model").addEventListener("click", () => {
     if (discard()) {
-      choose({...data.profiles[0], id: "", model: ""});
+      choose({...data.template, model: ""});
       $("model-name").focus();
     }
   });
@@ -165,4 +166,60 @@ function bindModels(initial) {
   });
   $("test-model").addEventListener("click", () => void perform("test"));
   $("remove-model").addEventListener("click", () => void perform("remove"));
+}
+
+function showLogin() {
+  const dialog = $("login-dialog"), password = $("login-password"), repeat = $("repeat-password");
+  const submit = $("login-submit"), toggle = $("switch-login");
+  let register = false;
+  function failed(message) {
+    text("login-error", message);
+    $("login-error").hidden = false;
+  }
+  dialog.oncancel = event => event.preventDefault();
+  toggle.onclick = () => {
+    register = !register;
+    $("login-error").hidden = true;
+    $("signup-fields").hidden = !register;
+    password.value = repeat.value = "";
+    password.autocomplete = register ? "new-password" : "current-password";
+    password.minLength = register ? 12 : 1;
+    repeat.required = register;
+    text("login-title", register ? "创建账号" : "登录 Harness Studio");
+    text("login-submit", register ? "注册并登录" : "登录");
+    text("switch-login", register ? "已有账号？登录" : "没有账号？注册");
+    $("login-name").focus();
+  };
+  $("login-form").onsubmit = async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    if (register && repeat.value !== password.value) return failed("两次输入的密码不一致。");
+    submit.disabled = toggle.disabled = true;
+    $("login-error").hidden = true;
+    try {
+      await api(register ? "/api/register" : "/api/login",
+        {username: $("login-name").value.trim(), password: password.value});
+      password.value = repeat.value = "";
+      location.replace("/");
+    } catch (e) {
+      const messages = {invalid_login: "用户名或密码不正确。", username_taken: "用户名已被使用。",
+        invalid_username: "请使用字母、数字、点、下划线或短横线。", invalid_password: "请输入 12 至 256 位密码。",
+        login_rate_limited: "尝试次数过多，请稍后再试。"};
+      failed(messages[e.message] || "暂时无法连接账号服务，请稍后重试。");
+      submit.disabled = toggle.disabled = false;
+    }
+  };
+  dialog.showModal();
+}
+
+function bindAccount(username) {
+  $("account-bar").hidden = false;
+  text("account-name", username);
+  $("logout").onclick = async () => {
+    if (hasDraft() && !window.confirm("退出后未发送的草稿将丢失，确定退出吗？")) return;
+    try {
+      await api("/api/logout", {});
+      location.replace("/");
+    } catch { error("退出登录失败，请重试。"); }
+  };
 }

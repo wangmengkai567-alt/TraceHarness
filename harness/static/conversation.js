@@ -280,6 +280,8 @@ function createMeter() {
     session_run_active: "会话还有运行中或未确认的操作，暂时不能压缩。",
     session_compacting: "另一个页面正在压缩上下文。",
     another_run_is_active: "请等当前任务完成后再压缩。",
+    model_key_required: "请先在模型配置中保存自己的 API 密钥。",
+    model_endpoint_denied: "该接口已停用，请在模型配置中更换接口。",
     model_profile_changed: "模型配置已变化，请先核对当前模型。",
     session_missing_or_expired: "此会话已过期，无法压缩。运行记录仍可查看。",
     summary_not_reduced: "新摘要没有缩小历史输入，已保留原上下文。",

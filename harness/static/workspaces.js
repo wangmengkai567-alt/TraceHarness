@@ -8,13 +8,13 @@ function bindWorkspaces({workspace_root: root, home, drives, workspaces}) {
   const child = (parent, leaf) => parent + (parent.endsWith(separator) ? "" : separator) + leaf;
   const errors = {
     invalid_workspace_name: "请输入有效的文件夹名称，不能包含路径分隔符、保留名或末尾的点。",
-    workspace_name_taken: "名称已存在，请换一个名称，或从本地文件夹中选择已有目录。",
+    workspace_name_taken: "名称已存在，请换一个名称，或从工作空间中选择已有目录。",
     workspace_create_failed: "无法创建工作空间，请检查目录权限和名称。",
     workspace_root_unavailable: "工作空间根目录不能是链接。",
-    invalid_workspace_path: "请输入本地文件夹的绝对路径。",
+    invalid_workspace_path: "请输入工作空间的绝对路径。",
     workspace_must_exist: "找不到该文件夹，请检查路径或重新选择。",
     workspace_read_failed: "无法读取该文件夹，请检查访问权限。",
-    workspace_private_directory: "不能选择内部数据目录。",
+    workspace_private_directory: "只能访问当前账号的工作空间。",
     session_compacting: "正在压缩会话，请稍后再试。"
   };
   let recent = workspaces, creating = false, busy = false, browseVersion = 0;
@@ -124,7 +124,7 @@ function bindWorkspaces({workspace_root: root, home, drives, workspaces}) {
     menu.open = false;
     $("picker-create").hidden = name.disabled = !create;
     $("picker-browse").hidden = path.disabled = create;
-    text("picker-title", create ? "新建工作空间" : "选择本地文件夹");
+    text("picker-title", create ? "新建工作空间" : "选择已有文件夹");
     text("picker-confirm", create ? "创建并使用" : "选择此文件夹");
     name.value = "";
     preview();
@@ -133,8 +133,9 @@ function bindWorkspaces({workspace_root: root, home, drives, workspaces}) {
     if (!create) browse($("workspace").value);
     (create ? name : path).focus();
   }
-  for (const [label, value] of [["主目录", home], ["默认目录", defaultWorkspace], ["我的工作空间", root],
-    ...drives.map(drive => [drive, drive])]) {
+  const shortcuts = new Map([[home, "主目录"], [defaultWorkspace, "默认目录"], [root, "我的工作空间"],
+    ...drives.map(drive => [drive, drive])]);
+  for (const [value, label] of shortcuts) {
     const shortcut = button(label, "quiet-button", () => browse(value));
     shortcut.title = value;
     $("picker-shortcuts").append(shortcut);

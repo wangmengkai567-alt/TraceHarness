@@ -87,7 +87,8 @@ def valid_pending(items):
 
 class Sessions:
     # 续聊上下文以 Redis 为准。磁盘上的运行记录可用于展示历史问答，无法恢复过期会话。
-    def __init__(self, config):
+    def __init__(self, config, *, account_id: str = ""):
+        self.prefix = PREFIX + (account_id + ":" if account_id else "")
         self.config = config
         self.password = os.environ.get("HARNESS_REDIS_PASSWORD", "")
         self.client = redis.Redis(host="127.0.0.1", port=config.redis_port, username="harness", password=self.password,
@@ -112,11 +113,10 @@ class Sessions:
         except RedisError:
             raise SessionError("redis_unavailable") from None
 
-    @staticmethod
-    def key(identifier):
+    def key(self, identifier):
         if not isinstance(identifier, str) or not SESSION_ID.fullmatch(identifier):
             raise SessionError("invalid_session_id")
-        return PREFIX + identifier
+        return self.prefix + identifier
 
     def decode(self, raw, identifier):
         # 读写共用校验逻辑，避免不完整的交互组或越界的摘要进入下一次请求。

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from itertools import count
 import os
 import re
 from pathlib import Path
@@ -17,6 +18,8 @@ IMAGE = "harness-sandbox:1"
 DOCKER = r"C:\Program Files\Docker\Docker\resources\bin\docker.exe" if os.name == "nt" else "/usr/bin/docker"
 PROJECT = "agent-harness"
 VERSION = "1"
+# 不同账号可在同一进程内拥有相同的运行编号。
+CONTAINER_SEQUENCE = count(1)
 
 
 class SandboxError(Exception):
@@ -144,8 +147,7 @@ class Sandbox:
             raise TerminationUnconfirmed()
         script = spec.get("verification_script")
         verifier = self.verifier_path(script) if script else None
-        number = len(self.records) + 1
-        name = f"harness-{self.store.run_id}-{os.getpid()}-{number}"
+        name = f"harness-{self.store.run_id}-{os.getpid()}-{next(CONTAINER_SEQUENCE)}"
         # 完整记录目录参与归属标签，区分不同 runs_dir 中可能相同的运行编号。
         labels = {"org.harness.project": PROJECT, "org.harness.run": self.store.run_id,
                   "org.harness.call": spec["call_id"], "org.harness.owner": str(self.store.directory.resolve())}

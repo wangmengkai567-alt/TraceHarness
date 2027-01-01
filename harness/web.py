@@ -11,7 +11,7 @@ import os
 import re
 import secrets
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 
+from .accounts import Accounts, Account, MAX_AGE
 from .config import Config
 from .diffs import artifact_diff
 from .models import OpenAICompatibleModel
@@ -40,7 +41,7 @@ from .sessions import SESSION_ID, Sessions, SessionError
 from .session_context import SessionContext
 from .memory import Memory, MemoryError
 from .ownership import RunRootError, RunRootLock
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 STATIC = Path(__file__).with_name("static")
 STATIC_FILES = {
@@ -64,9 +65,14 @@ class APIError(Exception):
         self.status, self.code = status, code
 
 
-def workspace_directory(value: str) -> Path:
+def workspace_directory(value: str, boundary: Path | None = None) -> Path:
     try:
-        path = Path(value).resolve(strict=True)
+        candidate = Path(value)
+        if boundary is not None and (not candidate.is_relative_to(boundary) or ".." in candidate.parts):
+            raise APIError(403, "workspace_private_directory")
+        path = candidate.resolve(strict=True)
+        if boundary is not None and not path.is_relative_to(boundary):
+            raise APIError(403, "workspace_private_directory")
         if not path.is_dir():
             raise ValueError
         return path
@@ -74,7 +80,8 @@ def workspace_directory(value: str) -> Path:
         raise APIError(400, "workspace_must_exist") from None
 
 
-def pick_workspace(action: str, body: dict) -> dict:
+def pick_workspace(action: str, body: dict, boundary: Path | None = None) -> dict:
+    root = boundary if boundary is not None else WORKSPACES
     if action == "create":
         name = body.get("name")
         if (set(body) != {"name"} or not isinstance(name, str) or not 1 <= len(name) <= 80
@@ -82,10 +89,10 @@ def pick_workspace(action: str, body: dict) -> dict:
                 or re.search(r'[<>:"/\\|?*\x00-\x1f]', name) or name.casefold() in {".memory", ".redis"}):
             raise APIError(400, "invalid_workspace_name")
         try:
-            WORKSPACES.mkdir(mode=0o700, exist_ok=True)
-            if WORKSPACES.is_symlink() or WORKSPACES.is_junction():
+            root.mkdir(mode=0o700, exist_ok=True)
+            if root.is_symlink() or root.is_junction():
                 raise APIError(400, "workspace_root_unavailable")
-            path = WORKSPACES / name
+            path = root / name
             path.mkdir(mode=0o700)
         except FileExistsError:
             raise APIError(409, "workspace_name_taken") from None
@@ -97,7 +104,7 @@ def pick_workspace(action: str, body: dict) -> dict:
     if (set(body) != {"path"} or not isinstance(value, str) or not Path(value).is_absolute()
             or (os.name == "nt" and not re.match(r"^[a-zA-Z]:[\\/]", value))):
         raise APIError(400, "invalid_workspace_path")
-    path = workspace_directory(value)
+    path = workspace_directory(value, boundary)
     if any(part.casefold() in {".redis", ".memory"} for part in path.parts):
         raise APIError(400, "workspace_private_directory")
     if action == "select":
@@ -113,7 +120,7 @@ def pick_workspace(action: str, body: dict) -> dict:
                         break
     except OSError:
         raise APIError(400, "workspace_read_failed") from None
-    return {"path": str(path), "parent": str(path.parent), "folders": sorted(folders[:500], key=str.casefold),
+    return {"path": str(path), "parent": str(path if path == boundary else path.parent), "folders": sorted(folders[:500], key=str.casefold),
             "truncated": len(folders) > 500}
 
 
@@ -210,20 +217,29 @@ class RunManager:
     """同一时刻只运行一个任务，所有状态修改都发生在服务端事件循环内。"""
 
     def __init__(self, config: Config, model_factory=None, secret_values: tuple[str, ...] = (),
-                 *, approval_timeout: float | None = None):
+                 *, approval_timeout: float | None = None, account: Account | None = None,
+                 endpoints: tuple[str, ...] = ()):
         # model_factory 便于测试注入模型；生产默认使用真实模型适配器。
         config.validate()
         self.root = Path(config.runs_dir).resolve()
-        self.profiles = Profiles(config, self.root)
+        account_id = account.identifier if account else ""
+        self.profiles = Profiles(config, self.root, account_id=account_id,
+                                 vault_key=account.vault_key if account else None, endpoints=endpoints)
         self.navigation = Navigation(self.root)
-        self.config = self.profiles.config(self.profiles.get(self.profiles.active))
+        self.config = self.profiles.selected_config()
         self.secrets = tuple(value for value in secret_values if value)
         self.model_factory = model_factory or self.create_model
+        self.requests_in_progress = 0
         self.approval_timeout = approval_timeout if approval_timeout is not None else config.approval_timeout_seconds
         self.process_control_blocked = False
         # 一旦无法确认命令进程树退出，就阻止新任务；此内存标记只在服务重启后重置。
         self.active: ActiveRun | None = None
-        self.sessions = Sessions(config)
+        self.sessions = Sessions(config, account_id=account_id)
+        self.boundary = self.root.parent / "workspaces" if account_id else None
+        if self.boundary:
+            self.boundary.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if self.boundary.resolve() != self.boundary:
+                raise ValueError("invalid workspace root")
         self.owner = uuid4().hex
         self.start_lock = asyncio.Lock()
         self.compacting = False
@@ -235,13 +251,15 @@ class RunManager:
         self.root_lock = RunRootLock(self.root).acquire()
 
     def create_model(self):
-        key = self.profiles.key(self.profiles.get(self.profiles.active))
-        if key and key not in self.secrets:
+        key = self.profiles.active_key()
+        if key not in self.secrets:
             self.secrets += (key,)
             self.memory = Memory(self.config, self.secrets)
         return OpenAICompatibleModel(self.config, key)
 
     async def configure_model(self, action, body):
+        if self.profiles.vault is None:
+            raise APIError(403, "login_required")
         if action == "test":
             config, key = await asyncio.to_thread(self.profiles.draft, body)
             try:
@@ -256,10 +274,8 @@ class RunManager:
         async with self.start_lock:
             if self.running:
                 raise APIError(409, "another_run_is_active")
-            try:
-                await asyncio.to_thread(self.profiles.change, action, body)
-            finally:
-                self.config = self.profiles.config(self.profiles.get(self.profiles.active))
+            await asyncio.to_thread(self.profiles.change, action, body)
+            self.config = self.profiles.selected_config()
             return self.profiles.public()
 
     async def session_context(self, identifier, body):
@@ -389,7 +405,7 @@ class RunManager:
         if (not isinstance(workspace, str) or not workspace.strip() or not isinstance(mode, str)
                 or mode not in {"model", "approval_demo"}):
             raise APIError(400, "invalid_workspace_or_mode")
-        path = workspace_directory(workspace)
+        path = workspace_directory(workspace, self.boundary)
         # 同一请求的身份只取决于提交内容，不受重试时输入文件或自动纳入的规范变化影响。
         submitted = body.get("input_files", [])
         if not isinstance(submitted, list) or any(not isinstance(name, str) for name in submitted):
@@ -415,6 +431,8 @@ class RunManager:
         # 同一会话内重试时比较请求签名。本地输入按相对路径计入，上传附件按文件名和内容摘要计入。
         session_id, request_id = body.get("session_id"), body.get("request_id")
         if mode == "model":
+            if self.boundary and not self.profiles.active:
+                raise APIError(400, "model_key_required")
             if not isinstance(request_id, str) or not SESSION_ID.fullmatch(request_id):
                 raise APIError(400, "invalid_request_id")
             doc, _ = await self.sessions.load(session_id)
@@ -718,7 +736,7 @@ class RunManager:
             raise APIError(409, "session_compacting")
         if method == "POST" and path in {"/api/workspaces/browse", "/api/workspaces/select", "/api/workspaces/create"}:
             action = path.rsplit("/", 1)[1]
-            result = await asyncio.to_thread(pick_workspace, action, body)
+            result = await asyncio.to_thread(pick_workspace, action, body, self.boundary)
             if action != "browse":
                 self.navigation.select(result["path"])
             return result
@@ -740,6 +758,11 @@ class RunManager:
         meter = re.fullmatch(r"/api/sessions/([0-9a-f]{32})/(context|compact)", path)
         if meter and (method, meter[2]) in {("GET", "context"), ("POST", "compact")}:
             return await self.session_context(meter[1], body)
+        if self.boundary and method == "POST" and path.startswith("/api/memory/"):
+            workspace = body.get("workspace")
+            if not isinstance(workspace, str):
+                raise APIError(400, "invalid_workspace_path")
+            workspace_directory(workspace, self.boundary)
         if method == "POST" and path == "/api/memory/list":
             return {"entries": self.memory.list(body)}
         if method == "POST" and path in {"/api/memory/create", "/api/memory/update", "/api/memory/delete"}:
@@ -750,7 +773,7 @@ class RunManager:
         if method == "POST" and path == "/api/sessions":
             if set(body) != {"workspace"} or not isinstance(body["workspace"], str) or not body["workspace"].strip():
                 raise APIError(400, "invalid_session_project")
-            project = workspace_directory(body["workspace"])
+            project = workspace_directory(body["workspace"], self.boundary)
             return self.sessions.public(await self.sessions.create(os.path.normcase(str(project))))
         session_match = re.fullmatch(r"/api/sessions/([0-9a-f]{32})", path)
         if method == "GET" and session_match:
@@ -767,9 +790,14 @@ class RunManager:
         if method == "POST" and path == "/api/history/delete":
             return await self.delete_history(body)
         if method == "GET" and path == "/api/runs":
+            # 目录读取可能跨越任务结束。读前仍在运行的记录不能因读后任务退出被误判为中断。
+            active = self.running
+            live_id = active.store.run_id if active else None
+            live_status = self.transient_status(live_id) if active else None
             rows = await asyncio.to_thread(recent_runs, self.root)
             return {"workspaces": self.navigation.paths, "titles": self.navigation.titles,
-                    "runs": [{**row, "status": row["status"] or self.transient_status(row["run_id"])}
+                    "runs": [{**row, "status": row["status"] or (
+                        live_status if row["run_id"] == live_id else self.transient_status(row["run_id"]))}
                              for row in rows]}
         if method == "POST" and path == "/api/runs":
             return await self.start(body)
@@ -842,6 +870,12 @@ class RunManager:
             return await self.respond(run_id, action.removeprefix("questions/"), body)
         raise APIError(404, "not_found")
 
+    async def recover(self):
+        try:
+            await recover(self.root, root_lock=self.root_lock)
+        except (TerminationUnconfirmed, OSError, ValueError, KeyError):
+            self.process_control_blocked = True
+
     async def shutdown(self):
         # 关闭服务时先发取消信号，再等待后台任务完成，使进程树清理和结果落盘有机会结束。
         async with self.start_lock:
@@ -871,23 +905,89 @@ SECURITY_HEADERS = {
 }
 
 
-def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
-    # Host/Origin 必须精确匹配 127.0.0.1:port；每次创建服务生成独立会话令牌。
-    authority = f"127.0.0.1:{port}"
-    origin = "http://" + authority
-    token = secrets.token_urlsafe(32)
+class WebAccounts(Accounts):
+    """登录身份决定运行管理器；多个浏览器登录同一账号，共用同一把运行锁。"""
+    def __init__(self, config: Config):
+        super().__init__(Path(config.runs_dir))
+        self.config = replace(config, base_url=config.base_url.rstrip("/"))
+        self.managers: dict[str, RunManager] = {}
+        self.lock = asyncio.Lock()
+        urls = [config.base_url, *os.environ.get("HARNESS_MODEL_ENDPOINTS", "").split(",")]
+        self.endpoints = tuple(dict.fromkeys(url.strip().rstrip("/") for url in urls if url.strip()))
+        for endpoint in self.endpoints:
+            replace(config, base_url=endpoint).validate()
+            url = urlsplit(endpoint)
+            if (url.port == 0 or url.username is not None or url.password is not None or "\\" in endpoint
+                    or any(c.isspace() for c in endpoint) or endpoint.endswith("/chat/completions")):
+                raise ValueError("invalid model endpoint")
+        self.owner = RunRootLock(self.root).acquire()
+
+    async def retire_idle(self):
+        # 登录过期后释放密钥、Redis 连接和目录锁。退出登录不取消正在运行的任务。
+        async with self.lock:
+            active = set()
+            for sid in list(self.logins):
+                if login := self.current(sid):
+                    active.add(login.account.identifier)
+            for uid, manager in list(self.managers.items()):
+                if (uid not in active and not manager.requests_in_progress and not manager.running
+                        and not manager.process_control_blocked):
+                    await manager.shutdown()
+                    del self.managers[uid]
+
+    async def reap(self):
+        while True:
+            await asyncio.sleep(60)
+            await self.retire_idle()
+
+    async def manager(self, account: Account):
+        async with self.lock:
+            if account.identifier not in self.managers:
+                home = self.root / account.identifier
+                config = replace(self.config, runs_dir=str(home / "runs"),
+                                 memory_db_path=str(home / "memory.sqlite3"))
+                manager = RunManager(config, account=account, endpoints=self.endpoints,
+                                     secret_values=(os.environ.get("TAVILY_API_KEY", ""),))
+                self.managers[account.identifier] = manager
+                await manager.recover()
+            return self.managers[account.identifier]
+
+    async def shutdown(self):
+        try:
+            await asyncio.gather(*(manager.shutdown() for manager in self.managers.values()))
+            self.managers.clear()
+            self.logins.clear()
+        finally:
+            self.owner.close()
+
+
+def create_app(service: RunManager | WebAccounts, port: int = 8765, *, public_origin: str = "") -> FastAPI:
+    # 仅显式注入模型的本地嵌入调用可使用独立 RunManager。serve 固定使用账号服务。
+    accounts = service if isinstance(service, WebAccounts) else None
+    if not accounts and (service.boundary or service.model_factory == service.create_model):
+        raise ValueError("Web service requires account authentication")
+    origin = public_origin or f"http://127.0.0.1:{port}"
+    address = urlsplit(origin)
+    if public_origin and (not accounts or address.scheme != "https" or not address.hostname
+                          or address.username is not None or address.password is not None
+                          or origin != "https://" + address.netloc):
+        raise ValueError("HARNESS_WEB_ORIGIN must be an HTTPS origin without a path")
+    authority = address.netloc
+    cookie = "__Host-harness" if public_origin else "harness_local_" + str(port)
+    local_token = secrets.token_urlsafe(32) if not accounts else None
 
     @asynccontextmanager
     async def lifespan(app):
-        # FastAPI 关闭阶段等待管理器完成任务清理。
+        reaper = asyncio.create_task(accounts.reap()) if accounts else None
         try:
-            try:
-                await recover(manager.root, root_lock=manager.root_lock)
-            except (TerminationUnconfirmed, OSError, ValueError, KeyError):
-                manager.process_control_blocked = True
+            if isinstance(service, RunManager):
+                await service.recover()
             yield
         finally:
-            await manager.shutdown()
+            if reaper:
+                reaper.cancel()
+                await asyncio.gather(reaper, return_exceptions=True)
+            await service.shutdown()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -902,9 +1002,24 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
                 raise APIError(403, "invalid_origin")
             if request.headers.get("sec-fetch-site") not in {None, "same-origin", "none"}:
                 raise APIError(403, "cross_site_request")
-            if request.url.path.startswith("/api/") and request.url.path != "/api/session":
-                if not secrets.compare_digest(request.headers.get("x-harness-token", ""), token):
+            path = request.url.path
+            public = (request.method == "GET" and path in STATIC_FILES) or (
+                accounts and request.method == "POST" and not request.url.query
+                and path in {"/api/login", "/api/register"})
+            if not public:
+                if accounts:
+                    login = accounts.current(request.cookies.get(cookie, ""))
+                    if not login:
+                        raise APIError(401, "login_required")
+                    request.state.token = login.token
+                    request.state.username = login.account.name
+                else:
+                    request.state.token = local_token
+                    request.state.username = None
+                if path != "/api/session" and not secrets.compare_digest(
+                        request.headers.get("x-harness-token", ""), request.state.token):
                     raise APIError(403, "invalid_token")
+                request.state.manager = await accounts.manager(login.account) if accounts else service
             if request.method not in {"GET", "POST"}:
                 raise APIError(405, "method_not_allowed")
             if request.method == "POST":
@@ -916,7 +1031,14 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
                     request.state.attachments = True
                 elif media != "application/json":
                     raise APIError(415, "json_required")
-            response = await call_next(request)
+            manager = getattr(request.state, "manager", None)
+            if manager:
+                manager.requests_in_progress += 1
+            try:
+                response = await call_next(request)
+            finally:
+                if manager:
+                    manager.requests_in_progress -= 1
         except APIError as error:
             response = JSONResponse({"error": error.code}, status_code=error.status)
         except Exception:
@@ -925,12 +1047,13 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
         return response
 
     @app.get("/api/session")
-    async def session():
-        # 同源页面先获取令牌和默认工作目录，后续 API 调用通过请求头携带令牌。
-        return {"token": token, "default_workspace": str(Path.cwd()),
-                "workspace_root": str(WORKSPACES), "home": str(Path.home()),
+    async def session(request: Request):
+        manager = request.state.manager
+        return {"token": request.state.token, "username": request.state.username,
+                "default_workspace": str(manager.boundary or Path.cwd()),
+                "workspace_root": str(manager.boundary or WORKSPACES), "home": str(manager.boundary or Path.home()),
                 "workspaces": manager.navigation.paths,
-                "drives": os.listdrives() if os.name == "nt" else ["/"],
+                "drives": [] if manager.boundary else (os.listdrives() if os.name == "nt" else ["/"]),
                 "process_control_blocked": manager.process_control_blocked,
                 "input_bytes": INPUT_BYTES, "input_count": INPUT_FILES, "read_bytes": manager.config.max_file_bytes,
                 "models": manager.profiles.public(),
@@ -948,7 +1071,7 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
             return Response((STATIC / name).read_bytes(), media_type=mime)
         if getattr(request.state, "attachments", False):
             body, uploads = await read_attachments(request)
-            return await manager.start(body, uploads)
+            return await request.state.manager.start(body, uploads)
         body = None
         if request.method == "POST":
             chunks = bytearray()
@@ -969,7 +1092,34 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
                 raise APIError(400, "json_object_required")
         if request.url.query:
             url += "?" + request.url.query
-        return await manager.dispatch(request.method, url, body)
+        if accounts and request.method == "POST":
+            if url in {"/api/login", "/api/register"}:
+                name, password = body.get("username"), body.get("password")
+                if (set(body) != {"username", "password"} or not isinstance(name, str)
+                        or not isinstance(password, str) or len(name) > 64 or len(password) > 256):
+                    raise APIError(400, "invalid_login")
+                try:
+                    sid = await accounts.login(name, password, register=url == "/api/register")
+                except ValueError as exc:
+                    code = str(exc)
+                    if code not in {"invalid_username", "invalid_password", "username_taken"}:
+                        code = "invalid_login"
+                    raise APIError(400, code) from None
+                except BlockingIOError:
+                    raise APIError(429, "login_rate_limited") from None
+                if not sid:
+                    raise APIError(401, "invalid_login")
+                accounts.logins.pop(request.cookies.get(cookie, ""), None)
+                response = JSONResponse({"ok": True})
+                response.set_cookie(cookie, sid, max_age=MAX_AGE, httponly=True,
+                                    secure=bool(public_origin), samesite="strict")
+                return response
+            if url == "/api/logout":
+                accounts.logins.pop(request.cookies.get(cookie, ""), None)
+                response = JSONResponse({"ok": True})
+                response.delete_cookie(cookie, secure=bool(public_origin), httponly=True, samesite="strict")
+                return response
+        return await request.state.manager.dispatch(request.method, url, body)
 
     @app.exception_handler(APIError)
     async def api_error(request, error):
@@ -1002,13 +1152,13 @@ def create_app(manager: RunManager, port: int = 8765) -> FastAPI:
 async def serve(config: Config, port: int = 8765):
     # 单体服务同时托管页面和 API，只绑定 IPv4 回环地址，禁用代理头信任和访问日志。
     import uvicorn
-    manager = RunManager(config, secret_values=tuple(os.environ.get(key, "") for key in (
-        "HARNESS_API_KEY", "TAVILY_API_KEY")))
+    manager = WebAccounts(config)
     try:
-        app = create_app(manager, port)
+        app = create_app(manager, port, public_origin=os.environ.get("HARNESS_WEB_ORIGIN", ""))
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port,
                                 access_log=False, proxy_headers=False, log_level="warning"))
-        print(f"Harness Web: http://127.0.0.1:{port}", flush=True)
+        site = os.environ.get("HARNESS_WEB_ORIGIN") or f"http://127.0.0.1:{port}"
+        print(f"Harness Web: {site}", flush=True)
         await server.serve()
     finally:
         await manager.shutdown()

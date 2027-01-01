@@ -27,6 +27,25 @@
         <path transform="rotate(324 24 24)" d="M22 17C17 10 20 3 25 2C29 2 30 5 28 10L25 17Z"/>
       </g><circle cx="24" cy="24" r="4.4" fill="#fa936a"/>
   </symbol></svg>
+  <dialog id="login-dialog" aria-labelledby="login-title">
+    <form id="login-form">
+      <svg class="brand-mark" aria-hidden="true" viewBox="0 0 48 48"><use href="#studio-mark"/></svg>
+      <h1 id="login-title">登录 Harness Studio</h1>
+      <p class="muted">登录后使用自己的模型、对话和工作空间。</p>
+      <label for="login-name">用户名</label>
+      <input id="login-name" name="username" autocomplete="username" maxlength="64" required autofocus>
+      <label for="login-password">密码</label>
+      <input type="password" id="login-password" name="password" autocomplete="current-password" maxlength="256" required>
+      <div id="signup-fields" hidden>
+        <label for="repeat-password">确认密码</label>
+        <input id="repeat-password" type="password" autocomplete="new-password" maxlength="256">
+        <p class="muted">用户名可用英文字母、数字、点、下划线和短横线。密码至少 12 位。</p>
+      </div>
+      <p id="login-error" role="alert" hidden></p>
+      <button class="primary full" id="login-submit" type="submit">登录</button>
+      <button id="switch-login" type="button" class="text-button">没有账号？注册</button>
+    </form>
+  </dialog>
   <header class="app-header">
     <button type="button" class="icon-button" id="toggle-sidebar" aria-controls="sidebar" aria-label="切换侧边栏" title="切换侧边栏">
       <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 4v16M6 8h1m-1 4h1"/></svg>
@@ -60,10 +79,14 @@
       </button>
     </div>
     <div id="thread-groups"></div>
+    <div id="account-bar" hidden>
+      <span id="account-name"></span>
+      <button type="button" class="text-button" id="logout">退出登录</button>
+    </div>
   </aside>
   <dialog id="add-space-dialog" aria-labelledby="add-space-title">
     <div class="section-heading"><h2 id="add-space-title">添加工作空间</h2><button class="icon-button close-x" id="cancel-space" aria-label="关闭">×</button></div>
-    <button type="button" id="side-browse" class="outline full">选择本地文件夹</button>
+    <button type="button" id="side-browse" class="outline full">选择已有文件夹</button>
     <button type="button" id="side-create" class="primary full">新建工作空间</button>
   </dialog>
   <dialog id="thread-dialog" aria-labelledby="thread-title">
@@ -97,7 +120,7 @@
           <label for="model-name">模型名称</label>
           <input id="model-name" required maxlength="256" placeholder="服务商提供的模型 ID" spellcheck="false">
           <label for="model-url">接口地址</label>
-          <input type="url" id="model-url" required maxlength="1024" placeholder="https://api.example.com/v1" spellcheck="false">
+          <select id="model-url" required></select>
           <label for="model-key">API 密钥</label>
           <input id="model-key" type="password" autocomplete="new-password" maxlength="2048" spellcheck="false">
           <p id="key-hint" class="muted"></p>
@@ -116,7 +139,7 @@
           </details>
         </fieldset>
         <p id="model-feedback" role="status"></p>
-        <p class="muted model-disclosure">测试会发送一条简短请求，可能产生费用。保存后对本机 Web 的后续提问生效。</p>
+        <p class="muted model-disclosure">测试会发送一条简短请求，可能产生费用。保存后仅对当前账号的后续提问生效。</p>
         <div class="actions">
           <button id="remove-model" class="text-button" type="button">删除配置</button>
           <button id="test-model" class="outline" type="button">测试连接</button>
@@ -283,7 +306,7 @@
               </summary>
               <div id="workspace-list" aria-label="可切换的工作空间"></div>
             </details>
-            <button id="browse-workspace" type="button" class="outline full" aria-haspopup="dialog">选择本地文件夹</button>
+            <button id="browse-workspace" type="button" class="outline full" aria-haspopup="dialog">选择已有文件夹</button>
           </div>
           <p id="workspace-error" class="error-banner" role="alert" hidden></p>
           <p class="muted">切换工作空间会开启新对话，使用该目录的规范和长期记忆。添加附件无需切换。</p>
@@ -335,7 +358,7 @@
         <p class="muted">将创建独立文件夹 <span id="picker-destination"></span></p>
       </div>
       <div id="picker-browse">
-        <label for="picker-path">本地文件夹</label>
+        <label for="picker-path">工作空间路径</label>
         <div class="picker-location">
           <button id="picker-up" type="button" class="outline" title="上一级" aria-label="上一级">↑</button>
           <input id="picker-path" required placeholder="粘贴绝对路径" autocomplete="off" spellcheck="false">

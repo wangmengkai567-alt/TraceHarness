@@ -371,6 +371,17 @@ dialog h2 { font-size: 21px; }
 .check-editor textarea { min-height: 65px; }
 
 /* 模型配置 */
+#login-dialog { width: min(410px, 94vw); padding: 32px; border-radius: 22px; }
+#login-dialog::backdrop { background: #f4f1fbf7; backdrop-filter: blur(16px); }
+#login-title { margin-top: 16px; font-size: 23px; }
+#login-form label { margin-top: 16px; }
+#login-form input, #login-submit { min-height: 44px; }
+#login-submit { margin-top: 24px; }
+#switch-login { display: block; margin: 14px auto 0; }
+#login-error { color: var(--bad); font-size: 14px; }
+#account-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-top: auto; border-top: 1px solid var(--line); padding: 12px; font-size: 14px; }
+#account-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #models-dialog { width: min(840px, 95vw); padding: 0; max-height: 92dvh; border-radius: 22px; }
 #models-dialog .section-heading { padding: 15px 24px; border-bottom: 1px solid var(--line); }
 .close-x { font-size: 25px; line-height: 1; color: var(--muted); }
