@@ -1,7 +1,7 @@
 "use strict";
 
 function bindSidebar() {
-  const panel = $("sidebar"), groups = $("thread-groups"), search = $("thread-search");
+  const panel = $("sidebar"), groups = $("thread-groups");
   const narrow = window.matchMedia("(max-width: 980px)");
   const collapsed = new Set(), threads = new Map();
   const dialog = $("thread-dialog");
@@ -19,7 +19,7 @@ function bindSidebar() {
   $("toggle-sidebar").onclick = () => visibility(panel.hidden);
   $("sidebar-shade").onclick = closeDrawer;
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !document.querySelector("dialog[open]") && !search.value) closeDrawer();
+    if (event.key === "Escape" && !document.querySelector("dialog[open]")) closeDrawer();
   });
   $("add-workspace").onclick = () => $("add-space-dialog").showModal();
   $("cancel-space").onclick = () => $("add-space-dialog").close();
@@ -36,14 +36,6 @@ function bindSidebar() {
     element.setAttribute("aria-label", title);
     element.onclick = action;
     return element;
-  }
-  function openThread(thread) {
-    closeDrawer();
-    const target = thread.latest.run_id;
-    navigate("studio", target);
-    if (selected !== target || currentPage !== "studio") return;
-    setTab("answer");
-    if (snapshot?.run_id === target) scrollToTurn(target);
   }
   function manage(thread) {
     editing = thread;
@@ -68,6 +60,7 @@ function bindSidebar() {
       await api("/api/sessions/" + editing.id + "/rename", {title});
       historyGeneration++;
       update(paths, {...titles, [editing.id]: title});
+      renderHistory();
       dialog.close();
     } catch {
       text("thread-error", "保存失败，请核对对话是否仍然存在。");
@@ -79,8 +72,7 @@ function bindSidebar() {
     paths = workspaces;
     titles = names;
     const current = workspaceKey($("workspace").value);
-    const query = search.value.trim().toLowerCase();
-    const key = pretty([paths, titles, runs, current, selected, query]);
+    const key = pretty([paths, titles, runs, current, selected]);
     if (key === listKey) return;
     listKey = key;
     if (activePath !== current) collapsed.delete(current);
@@ -124,9 +116,6 @@ function bindSidebar() {
     for (const [id, {path, items}] of projects) {
       const folder = path.split(/[\\/]/).at(-1) || path;
       const label = labels.get(folder) > 1 ? path : folder;
-      const matching = items.filter(thread => !query || thread.title.toLowerCase().includes(query)
-        || thread.rows.some(row => row.task.toLowerCase().includes(query)));
-      if (query && !matching.length) continue;
       const block = node("section", "project");
       const header = node("div", "project-header");
       const list = node("div", "thread-list");
@@ -139,13 +128,13 @@ function bindSidebar() {
       icon.removeAttribute("id");
       toggle.append(icon, node("span", "", label));
       block.dataset.current = String(id === current);
-      list.hidden = !query && collapsed.has(id);
+      list.hidden = collapsed.has(id);
       toggle.setAttribute("aria-expanded", String(!list.hidden));
       header.append(toggle, button("＋", "project-new", "在 " + label + " 新建对话", () => workspacePicker.choose(path, true)));
-      for (const thread of matching) {
+      for (const thread of items) {
         const row = node("div", "thread-row");
         const currentThread = thread.rows.some(item => item.run_id === selected);
-        const entry = button("", "thread-link", thread.title, () => openThread(thread));
+        const entry = button("", "thread-link", thread.title, () => openTurn(thread.latest));
         entry.setAttribute("aria-current", String(currentThread));
         const last = thread.latest;
         const today = new Date(last.started_at).toDateString() === new Date().toDateString();
@@ -155,14 +144,12 @@ function bindSidebar() {
         row.append(entry, button("···", "thread-options", "管理对话 " + thread.title, () => manage(thread)));
         list.append(row);
       }
-      if (!matching.length) list.append(node("p", "muted", "暂无对话"));
+      if (!items.length) list.append(node("p", "muted", "暂无对话"));
       block.append(header, list);
       groups.append(block);
     }
     if (allPaths.has(previous)) filter.value = previous;
-    if (!groups.childElementCount) groups.append(node("p", "empty-note", "没有匹配的对话"));
   }
-  search.oninput = () => update();
 
   const prior = $("prior-turns");
   let visibleSession, loadedKey, requestNumber = 0, anchor;
@@ -259,5 +246,18 @@ function bindSidebar() {
       prior.replaceChildren(retry);
     }
   }
-  return {update, closeDrawer, reset, show, restore, backToChat};
+  function openTurn(row) {
+    if (posting) return;
+    const latest = threads.get(row.session_id)?.latest.run_id || row.run_id;
+    navigate("studio", latest);
+    if (currentPage !== "studio" || selected !== latest) return;
+    if ($("history-dialog").open) $("history-dialog").close();
+    closeDrawer();
+    setTab("answer");
+    if (snapshot?.run_id === latest && (latest === row.run_id || document.getElementById("turn-" + row.run_id))) {
+      scrollToTurn(row.run_id);
+    } else if (row.session_id) anchor = row.run_id;
+  }
+  function threadTitle(id) { return threads.get(id)?.title; }
+  return {update, closeDrawer, reset, show, restore, backToChat, openTurn, threadTitle};
 }

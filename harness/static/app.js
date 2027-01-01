@@ -117,7 +117,7 @@ async function api(path, body, files) {
   return value;
 }
 let currentPage = "studio";
-const pages = {studio: "问答", history: "运行记录", memory: "长期记忆"};
+const pages = {studio: "问答", memory: "长期记忆"};
 
 function pagePath(page, run) {
   const query = page === "studio" ? "" : "?view=" + page;
@@ -129,11 +129,11 @@ function pageFromLocation() {
 }
 function showPage(page) {
   sidebar?.closeDrawer();
+  if ($("history-dialog").open) $("history-dialog").close();
   currentPage = page;
   document.title = pages[page] + " · Harness Studio";
   $("studio").hidden = page !== "studio";
   $("reset-task").hidden = page === "memory";
-  $("history-page").hidden = page !== "history";
   $("memory-page").hidden = page !== "memory";
   for (const name of Object.keys(pages)) {
     $("nav-" + name).setAttribute("aria-current", name === page ? "page" : "false");
@@ -142,7 +142,6 @@ function showPage(page) {
   controls();
   if (page === "studio" && snapshot && activeTab === "answer") $("result-header").scrollIntoView();
   else window.scrollTo(0, 0);
-  if (page === "history" && window.matchMedia("(pointer: fine)").matches) $("history-search").focus({preventScroll: true});
 }
 function navigate(page, run = selected) {
   if (posting || (page === currentPage && run === selected)) return;
@@ -155,12 +154,13 @@ function navigate(page, run = selected) {
   showPage(page);
 }
 function bindNavigation() {
-  for (const name of ["home", ...Object.keys(pages)]) {
-    const link = name === "home" ? $("home") : $("nav-" + name);
+  for (const name of Object.keys(pages)) {
+    const link = $("nav-" + name);
     link.addEventListener("click", event => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      navigate(name === "home" ? "studio" : name);
+      if (name === currentPage) sidebar.closeDrawer();
+      else navigate(name);
     });
   }
   window.addEventListener("popstate", () => {
@@ -598,9 +598,6 @@ $("open-progress").addEventListener("click", () => setTab("progress", true));
 $("open-review").addEventListener("click", () => setTab("review", true));
 $("outcome-summary").addEventListener("click", () => setTab("review", true));
 $("show-files").addEventListener("click", () => setTab("files", true));
-$("history-search").addEventListener("input", renderHistory);
-$("history-filter").addEventListener("change", renderHistory);
-$("history-workspace").addEventListener("change", renderHistory);
 function hasDraft() {
   return Boolean($("task").value || checkRows.length || $("input-files").value || attachments.size);
 }
@@ -1107,7 +1104,7 @@ const historySelection = new Set();
 let managing = false, visibleRecords = [], deleting = [], deletingSession = null, historyGeneration = 0;
 function updateSelection() {
   $("batch-tools").hidden = !managing;
-  text("manage-history", managing ? "完成" : "批量管理");
+  text("manage-history", managing ? "返回对话列表" : "清理记录");
   $("select-history").disabled = !visibleRecords.length;
   $("select-history").checked = !!visibleRecords.length && visibleRecords.length === historySelection.size;
   $("select-history").indeterminate = historySelection.size > 0 && historySelection.size < visibleRecords.length;
@@ -1128,8 +1125,50 @@ function confirmDelete(ids, session = null) {
   $("delete-error").hidden = true;
   $("delete-dialog").showModal();
 }
+function toggleFilters(visible) {
+  $("history-filters").hidden = !visible;
+  $("toggle-filters").setAttribute("aria-expanded", String(visible));
+  if (!visible) {
+    for (const name of ["workspace", "period", "filter"]) $("history-" + name).value = "";
+  }
+}
+$("thread-search").addEventListener("click", () => {
+  sidebar.closeDrawer();
+  managing = false;
+  historySelection.clear();
+  $("history-notice").hidden = true;
+  $("history-search").value = "";
+  toggleFilters(false);
+  renderHistory();
+  $("history-dialog").showModal();
+  $("history").scrollTop = 0;
+  const older = $("history").querySelector("details");
+  if (older) older.open = false;
+});
+$("close-history").addEventListener("click", () => $("history-dialog").close());
+$("toggle-filters").addEventListener("click", () => {
+  toggleFilters($("history-filters").hidden);
+  renderHistory();
+});
+$("history-search").addEventListener("input", renderHistory);
+$("history-search").addEventListener("keydown", event => {
+  if (event.isComposing || managing) return;
+  const first = $("history").querySelector("button");
+  if (event.key === "Enter") {
+    event.preventDefault();
+    first?.click();
+  }
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    first?.focus();
+  }
+});
+for (const name of ["workspace", "period", "filter"]) {
+  $("history-" + name).addEventListener("change", renderHistory);
+}
 $("manage-history").addEventListener("click", () => {
   managing = !managing;
+  $("history").scrollTop = 0;
   historySelection.clear();
   $("history-notice").hidden = true;
   renderHistory();
@@ -1173,22 +1212,12 @@ $("confirm-delete").addEventListener("click", async () => {
     $("confirm-delete").disabled = $("cancel-delete").disabled = false;
   }
 });
-function renderHistory() {
-  const query = ($("history-search").value || "").trim().toLowerCase();
-  const filter = $("history-filter").value;
-  const workspace = $("history-workspace").value;
-  const historyKey = pretty([runs, selected, query, filter, workspace, managing]);
-  if (historyKey === lastHistoryKey) return;
-  lastHistoryKey = historyKey;
-  const recent = $("recent-runs");
-  recent.replaceChildren();
-  const matches = runs.filter(run => {
-    if (workspace && workspaceKey(run.workspace || "") !== workspace) return false;
-    if (filter === "active" && !activeStatuses.has(run.status)) return false;
-    if (filter === "failed" && !["failed", "interrupted", "budget_exceeded", "verification_failed"].includes(run.status)) return false;
-    if (filter && !["active", "failed"].includes(filter) && run.status !== filter) return false;
-    return [run.run_id, run.task, run.model, run.workspace, statuses[run.status]].join(" ").toLowerCase().includes(query);
-  });
+function runGroup(status) {
+  if (activeStatuses.has(status)) return "active";
+  if (["failed", "interrupted", "budget_exceeded", "verification_failed"].includes(status)) return "failed";
+  return status;
+}
+function renderBaselines() {
   const baseline = $("baseline"), previous = baseline.value;
   const prompt = node("option", "", "选择基准运行"); prompt.value = ""; baseline.replaceChildren(prompt);
   for (const run of runs) {
@@ -1200,56 +1229,90 @@ function renderHistory() {
   if (!baseline.value) $("comparison").replaceChildren();
   baseline.disabled = baseline.children.length === 1;
   if (baseline.disabled) prompt.textContent = "暂无其他已结束的模型运行";
-  visibleRecords = matches.filter(row => !activeStatuses.has(row.status)).map(row => row.run_id);
+}
+
+function historyEntry(run, title, showQuestion) {
+  const row = node("div", "history-row");
+  if (managing) {
+    const box = node("input");
+    box.type = "checkbox";
+    box.disabled = activeStatuses.has(run.status);
+    box.checked = historySelection.has(run.run_id);
+    box.setAttribute("aria-label", "选择 " + displayRunId(run.run_id));
+    box.addEventListener("change", () => {
+      if (box.checked) historySelection.add(run.run_id);
+      else historySelection.delete(run.run_id);
+      updateSelection();
+    });
+    row.append(box);
+  }
+  const button = node("button", "recent-run");
+  button.type = "button";
+  const folder = run.workspace?.split(/[\\/]/).at(-1) || run.workspace;
+  const name = title || run.task?.trim() || "未命名任务";
+  const label = node("span", "history-title");
+  label.append(node("span", "", managing ? run.task : name));
+  if (showQuestion && !managing) label.append(node("small", "", run.task));
+  button.append(label);
+  if (folder) button.append(node("small", "history-folder", folder));
+  const today = new Date(run.started_at).toDateString() === new Date().toDateString();
+  const date = dateText(run.started_at, today);
+  const time = today ? date.slice(0, 5) : managing ? date.slice(0, 11) : date.split(" ")[0];
+  const active = activeStatuses.has(run.status);
+  const when = node("small", "history-time", active ? statuses[run.status] : time);
+  if (active) when.className += " running";
+  button.append(when, node("span", "sr-only", "运行编号 " + run.run_id));
+  button.title = [run.task, run.workspace, dateText(run.started_at)].filter(Boolean).join("\n");
+  button.addEventListener("click", () => sidebar.openTurn(run));
+  row.append(button);
+  return row;
+}
+
+function renderHistory() {
+  const query = ($("history-search").value || "").trim().toLowerCase();
+  const workspace = $("history-workspace").value;
+  const filter = $("history-filter").value;
+  const days = Number($("history-period").value);
+  const today = new Date();
+  const since = days ? new Date(today.getFullYear(), today.getMonth(), today.getDate() - days + 1) : null;
+  const titles = runs.map(row => sidebar?.threadTitle(row.session_id));
+  const key = JSON.stringify([runs, titles, selected, query, filter, workspace, since, managing]);
+  if (key === lastHistoryKey) return;
+  lastHistoryKey = key;
+  renderBaselines();
+  const found = new Set();
+  const entries = [], standalone = [];
+  const filtered = query || filter || workspace || days;
+  visibleRecords = [];
+  // 正常浏览按会话去重，清理时逐条选择，避免误删整段对话。
+  runs.forEach((run, index) => {
+    if (workspace && workspaceKey(run.workspace || "") !== workspace) return;
+    if (since && !(Date.parse(run.started_at) >= since)) return;
+    if (filter && runGroup(run.status) !== filter) return;
+    const title = titles[index];
+    const matches = [title, run.workspace, run.run_id, run.model, statuses[run.status]]
+      .some(value => value?.toLowerCase().includes(query));
+    if (query && !matches && !run.task?.toLowerCase().includes(query)) return;
+    if (!managing && run.session_id) {
+      if (found.has(run.session_id)) return;
+      found.add(run.session_id);
+    }
+    if (managing && !activeStatuses.has(run.status)) visibleRecords.push(run.run_id);
+    const group = !managing && !filtered && !run.session_id ? standalone : entries;
+    group.push(historyEntry(run, title, query && !matches && title && title !== run.task));
+  });
   for (const id of historySelection) if (!visibleRecords.includes(id)) historySelection.delete(id);
   updateSelection();
-  let lastDay = "";
-  for (const run of matches) {
-    const day = run.started_at ? new Date(run.started_at).toLocaleDateString("zh-CN", {year: "numeric", month: "long", day: "numeric"}) : "较早的记录";
-    if (day !== lastDay) recent.append(node("h2", "history-day", day));
-    lastDay = day;
-    const row = node("div", "history-row");
-    const active = activeStatuses.has(run.status);
-    if (managing) {
-      const box = node("input");
-      box.type = "checkbox"; box.disabled = active; box.checked = historySelection.has(run.run_id);
-      box.setAttribute("aria-label", "选择 " + displayRunId(run.run_id));
-      box.addEventListener("change", () => {
-        if (box.checked) historySelection.add(run.run_id);
-        else historySelection.delete(run.run_id);
-        updateSelection();
-      });
-      row.append(box);
-    }
-    const button = node("button", "recent-run"); button.type = "button"; button.setAttribute("aria-current", String(run.run_id === selected));
-    const detail = node("span", "recent-run-text");
-    const time = run.started_at && new Date(run.started_at).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"});
-    const folder = run.workspace?.split(/[\\/]/).at(-1) || run.workspace;
-    const metadata = [time, folder, run.model, duration(run.elapsed_seconds), tokenText(run) + " Token",
-      displayRunId(run.run_id)].filter(Boolean);
-    detail.append(node("strong", "", run.task || "未命名任务"), node("small", "", metadata.join(" · ")));
-    const state = node("span", "status-badge", statuses[run.status] || run.status);
-    state.dataset.status = run.status;
-    button.append(detail, state);
-    button.title = [run.task, run.workspace].filter(Boolean).join("\n");
-    button.addEventListener("click", () => {
-      navigate("studio", run.run_id);
-      if (selected === run.run_id && currentPage === "studio") setTab("review", true);
-    });
-    row.append(button);
-    if (!managing && !active) {
-      const trash = node("button", "icon-button trash");
-      trash.type = "button";
-      trash.title = "删除记录";
-      trash.setAttribute("aria-label", "删除记录 " + displayRunId(run.run_id));
-      trash.addEventListener("click", () => confirmDelete([run.run_id]));
-      row.append(trash);
-    }
-    recent.append(row);
-  }
-  if (!matches.length) recent.append(node("p", "empty-note", query || filter ? "没有匹配的任务" : "任务开始后会保存在这里"));
+  if (standalone.length && entries.length) {
+    const older = node("details", "standalone");
+    older.append(node("summary", "", "独立运行记录（" + standalone.length + "）"), ...standalone);
+    entries.push(older);
+  } else if (standalone.length) entries.push(...standalone);
+  text("history-label", managing ? "选择要删除的单次运行" : filtered ? "搜索结果" : "最近对话");
+  if (!entries.length) entries.push(node("p", "empty-note", filtered ? "没有匹配的对话" : "暂无对话"));
+  const recent = $("recent-runs");
+  recent.replaceChildren(...entries);
   $("history").replaceChildren(recent);
-  text("history-count", matches.length + " 项");
 }
 async function loadHistory() {
   const generation = historyGeneration;
@@ -1390,7 +1453,7 @@ async function submit(mode) {
       error("这段对话已过期。要保留输入并独立提问，请在「选项」中选择「新建会话」。");
     } else if (e.message === "workspace_must_exist") {
       error("工作文件夹不存在，请在「选项」中重新选择工作空间。");
-    } else error(reasons[e.message] || "提交失败：" + e.message + "。可在运行记录中核对是否已启动。");
+    } else error(reasons[e.message] || "提交失败：" + e.message + "。可在「搜索对话」中核对是否已启动。");
   }
   finally { posting = false; controls(); }
 }
